@@ -29,8 +29,6 @@ target_compile_features(veritrie PUBLIC cxx_std_20)
 target_include_directories(veritrie PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(veritrie PUBLIC Threads::Threads OpenSSL::Crypto)
 
-add_library(muabase_db ALIAS veritrie)
-
 macro(veritrie_register_test target_name)
    set_target_properties(${target_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${ROOT_BINARY_DIR})
    if(COMMAND native_test)
