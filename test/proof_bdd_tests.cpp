@@ -1,5 +1,6 @@
 #include "bdd_lite.hpp"
 
+#include <veritrie/chunked_merkle.hpp>
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/proof.hpp>
 
@@ -600,6 +601,76 @@ SCENARIO("MerkleDiffProof (veritrie.diff_proof.v1) verifies pre-to-post transiti
             auto dup_mut = *parsed_clear;
             dup_mut.proof.mutations.push_back(dup_mut.proof.mutations.front());
             REQUIRE(!verify_anchored_diff_proof(dup_mut));
+         }
+      }
+   }
+}
+
+SCENARIO("Chunked Merkle snapshot hashing gates by payload size and enforces 40% delta cutoff")
+{
+   GIVEN("payloads spanning 256 KiB flat fallback, 1 MiB 128 KiB chunks, and 16 MiB 2 MiB chunks")
+   {
+      auto make_blob = [](std::size_t bytes, std::uint8_t seed)
+      {
+         std::vector<std::byte> buf(bytes);
+         for (std::size_t i = 0; i < bytes; ++i)
+            buf[i] = static_cast<std::byte>((i * 131u + seed) & 0xFFu);
+         return buf;
+      };
+
+      const auto blob_256k = make_blob(256 * 1024, 1);
+      auto       blob_1m   = make_blob(1024 * 1024, 2);
+      const auto blob_16m  = make_blob(16 * 1024 * 1024, 3);
+
+      WHEN("computing and verifying manifests and chunk-level delta plans")
+      {
+         const auto m_256k = compute_snapshot_manifest(blob_256k);
+         const auto m_1m   = compute_snapshot_manifest(blob_1m);
+         const auto m_16m  = compute_snapshot_manifest(blob_16m);
+
+         auto blob_1m_delta1 = blob_1m;
+         blob_1m_delta1[500] ^= std::byte{0x5A};
+         const auto m_1m_delta1 = compute_snapshot_manifest(blob_1m_delta1);
+
+         auto blob_1m_delta4 = blob_1m;
+         for (std::size_t c = 0; c < 4; ++c)
+            blob_1m_delta4[c * (128 * 1024) + 17] ^= std::byte{0x3C};
+         const auto m_1m_delta4 = compute_snapshot_manifest(blob_1m_delta4);
+
+         auto tampered_1m = blob_1m;
+         tampered_1m[700000] ^= std::byte{0x01};
+
+         const auto plan_good = plan_snapshot_delta(m_1m, m_1m_delta1);
+         const auto plan_bad  = plan_snapshot_delta(m_1m, m_1m_delta4);
+
+         THEN("size gates, integrity checks, and delta thresholds behave deterministically")
+         {
+            REQUIRE(m_256k.strategy == SnapshotHashStrategy::FlatSha256);
+            REQUIRE(m_256k.chunk_hashes.empty());
+            REQUIRE(m_256k.metadata_bytes() == 32);
+            REQUIRE(verify_snapshot_manifest(blob_256k, m_256k));
+
+            REQUIRE(m_1m.strategy == SnapshotHashStrategy::ChunkedTree);
+            REQUIRE(m_1m.chunk_bytes == 128 * 1024);
+            REQUIRE(m_1m.chunk_hashes.size() == 8);
+            REQUIRE(verify_snapshot_manifest(blob_1m, m_1m));
+            REQUIRE(!verify_snapshot_manifest(tampered_1m, m_1m));
+
+            REQUIRE(m_16m.strategy == SnapshotHashStrategy::ChunkedTree);
+            REQUIRE(m_16m.chunk_bytes == 2 * 1024 * 1024);
+            REQUIRE(m_16m.chunk_hashes.size() == 8);
+            REQUIRE(verify_snapshot_manifest(blob_16m, m_16m));
+
+            // 1 of 8 chunks = 12.5% (1250 bps <= 4000), > 60% wire bandwidth saved
+            REQUIRE(plan_good.use_delta_sync);
+            REQUIRE(plan_good.dirty_bps == 1250);
+            REQUIRE(plan_good.dirty_chunk_indices.size() == 1);
+            REQUIRE(plan_good.wire_bytes * 100 < plan_good.full_bytes * 40);
+
+            // 4 of 8 chunks = 50% (5000 bps > 4000) -> reject delta sync
+            REQUIRE(!plan_bad.use_delta_sync);
+            REQUIRE(plan_bad.dirty_bps == 5000);
+            REQUIRE(plan_bad.dirty_chunk_indices.size() == 4);
          }
       }
    }

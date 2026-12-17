@@ -16,6 +16,7 @@ find_package(OpenSSL REQUIRED Crypto)
 
 add_library(veritrie
    src/sal.cpp
+   src/chunked_merkle.cpp
    src/cow_art.cpp
    src/dwal_engine.cpp
    src/live_sql.cpp
