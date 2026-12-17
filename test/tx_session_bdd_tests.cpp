@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace veritrie;
@@ -508,6 +509,86 @@ SCENARIO("Aborted TxSessions automatically drain deferred SAL garbage without ma
          THEN("SAL live object count returns to baseline without external drain_garbage calls")
          {
             REQUIRE(sal.stats().live_objects == baseline_live);
+         }
+      }
+   }
+}
+
+SCENARIO("Concurrent callers running execute_parallel_batch converge cleanly on persistent wave pool")
+{
+   GIVEN("four concurrent caller threads running independent parallel batches")
+   {
+      ScopedDir        dir{"tx_parallel_multi_caller"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 512 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      std::vector<ArtRoot> bases(4);
+      for (int c = 0; c < 4; ++c)
+      {
+         for (int k = 0; k < 16; ++k)
+         {
+            bases[static_cast<std::size_t>(c)] =
+                art.upsert(bases[static_cast<std::size_t>(c)],
+                           bspan("c/" + std::to_string(c) + "/init/" + std::to_string(k)),
+                           bspan("0"));
+         }
+      }
+
+      WHEN("all 4 callers run execute_parallel_batch simultaneously with worker_threads = 4")
+      {
+         std::vector<ParallelBatchResult> results(4);
+         std::vector<std::thread>         callers;
+         callers.reserve(4);
+
+         auto make_batch = [](int caller_id)
+         {
+            std::vector<ParallelTxFn> batch;
+            batch.reserve(32);
+            for (int i = 0; i < 32; ++i)
+            {
+               batch.push_back(
+                   [caller_id, i](TxSession& tx) -> bool
+                   {
+                      tx.upsert(bspan("c/" + std::to_string(caller_id) + "/tx/" +
+                                      std::to_string(i)),
+                                bspan(std::to_string(caller_id * 100 + i)));
+                      return (i % 5) != 0;
+                   });
+            }
+            return batch;
+         };
+
+         for (int c = 0; c < 4; ++c)
+         {
+            callers.emplace_back(
+                [&, c]()
+                {
+                   auto batch = make_batch(c);
+                   results[static_cast<std::size_t>(c)] = execute_parallel_batch(
+                       art, bases[static_cast<std::size_t>(c)], batch, {.worker_threads = 4}, nullptr);
+                });
+         }
+         for (auto& th : callers)
+            th.join();
+
+         THEN("every caller matches sequential execution without worker deadlocks")
+         {
+            for (int c = 0; c < 4; ++c)
+            {
+               auto    batch    = make_batch(c);
+               ArtRoot seq_root = bases[static_cast<std::size_t>(c)];
+               for (const auto& fn : batch)
+               {
+                  TxSession s{art, seq_root};
+                  if (fn(s))
+                     seq_root = s.commit().post_root;
+               }
+               REQUIRE(results[static_cast<std::size_t>(c)].stats.committed_txs == 25);
+               REQUIRE(results[static_cast<std::size_t>(c)].stats.aborted_txs == 7);
+               REQUIRE(merkle.compute_root(results[static_cast<std::size_t>(c)].post_root) ==
+                       merkle.compute_root(seq_root));
+            }
          }
       }
    }
