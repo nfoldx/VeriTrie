@@ -1,5 +1,6 @@
 #include "bdd_lite.hpp"
 
+#include <veritrie/dax_extent.hpp>
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/pinned_handle.hpp>
 #include <veritrie/store.hpp>
@@ -710,6 +711,122 @@ SCENARIO("PinnedStatePool isolates speculative state with ExitCritical priority 
             auto ev = exit_h.get(bview("custody/exit"));
             REQUIRE(ev.has_value() && bstr(*ev) == "UNILATERAL_USER_EXIT");
             REQUIRE(store.allocator().stats().live_objects == baseline_live);
+         }
+      }
+   }
+}
+
+SCENARIO("DaxExtentView enforces 100-epoch finality gate and serves zero-copy anchored extents")
+{
+   GIVEN("a populated Store snapshot compacted into a read-only 4 KiB-aligned extent")
+   {
+      auto bview = [](std::string_view sv) noexcept -> std::span<const std::byte>
+      { return {reinterpret_cast<const std::byte*>(sv.data()), sv.size()}; };
+      auto bstr = [](std::span<const std::byte> v)
+      { return std::string(reinterpret_cast<const char*>(v.data()), v.size()); };
+
+      ScopedDir dir{"veritrie_dax_extent_bdd"};
+      Store     store{dir.path / "store", StoreConfig{.segment_bytes = 256 * 1024},
+                  OpenMode::Create};
+      auto      ws = store.start_write_session();
+
+      ArtRoot root;
+      for (int i = 0; i < 400; ++i)
+      {
+         char kbuf[32];
+         std::snprintf(kbuf, sizeof(kbuf), "epoch/%04d", i);
+         ws->upsert(root, cspan(kbuf), std::string(96, static_cast<char>('a' + (i % 26))));
+      }
+      ws->set_top_root(root);
+
+      const auto extent_path = dir.path / "epoch_0001_0050.dax";
+
+      WHEN("attempting compaction before 100 epochs vs after 100 epochs of finality")
+      {
+         bool young_rejected = false;
+         try
+         {
+            DaxExtentView::compact_from_art(extent_path, store.art(), root, 1, 50, 149);
+         }
+         catch (const std::invalid_argument&)
+         {
+            young_rejected = true;
+         }
+         REQUIRE(young_rejected);
+
+         DaxExtentView::compact_from_art(extent_path, store.art(), root, 1, 50, 150);
+         auto dax = DaxExtentView::open_readonly(extent_path, true);
+
+         Merkleizer merkle{store.art()};
+         const auto expected_root = merkle.compute_root(root);
+
+         auto v123 = dax.get_view(bview("epoch/0123"));
+         auto miss = dax.get_view(bview("epoch/9999"));
+
+         std::vector<std::string> scanned_keys;
+         const std::size_t scanned =
+             dax.scan_range(bview("epoch/0100"), bview("epoch/0115"), 0,
+                            [&](std::span<const std::byte> k, std::span<const std::byte> v)
+                            {
+                               REQUIRE(v.size() == 96);
+                               scanned_keys.push_back(bstr(k));
+                               return true;
+                            });
+
+         // Tamper payload byte and check verify_payload_crc catches corruption
+         const auto bad_payload_path = dir.path / "bad_payload.dax";
+         std::filesystem::copy_file(extent_path, bad_payload_path);
+         {
+            std::fstream fs(bad_payload_path, std::ios::binary | std::ios::in | std::ios::out);
+            fs.seekp(static_cast<std::streamoff>(kDaxPageBytes + 16));
+            char b = 0;
+            fs.read(&b, 1);
+            b ^= 0x55;
+            fs.seekp(static_cast<std::streamoff>(kDaxPageBytes + 16));
+            fs.write(&b, 1);
+         }
+         bool payload_crc_caught = false;
+         try
+         {
+            (void)DaxExtentView::open_readonly(bad_payload_path, true);
+         }
+         catch (const std::runtime_error&)
+         {
+            payload_crc_caught = true;
+         }
+
+         // Tamper superblock field and check header CRC catches corruption
+         const auto bad_hdr_path = dir.path / "bad_header.dax";
+         std::filesystem::copy_file(extent_path, bad_hdr_path);
+         {
+            std::fstream fs(bad_hdr_path, std::ios::binary | std::ios::in | std::ios::out);
+            fs.seekp(offsetof(DaxExtentSuperblock, epoch_max));
+            std::uint64_t bogus = 9999;
+            fs.write(reinterpret_cast<const char*>(&bogus), sizeof(bogus));
+         }
+         bool header_crc_caught = false;
+         try
+         {
+            (void)DaxExtentView::open_readonly(bad_hdr_path, false);
+         }
+         catch (const std::runtime_error&)
+         {
+            header_crc_caught = true;
+         }
+
+         THEN("finalized extents match Merkle root, serve zero-copy scans, and reject tampering")
+         {
+            REQUIRE(dax.is_open());
+            REQUIRE(dax.superblock().version == 2);
+            REQUIRE(dax.superblock().entry_count == 400);
+            REQUIRE(dax.merkle_root() == expected_root);
+            REQUIRE(v123.has_value() && v123->size() == 96);
+            REQUIRE(!miss.has_value());
+            REQUIRE(scanned == 15);
+            REQUIRE(scanned_keys.front() == "epoch/0100");
+            REQUIRE(scanned_keys.back() == "epoch/0114");
+            REQUIRE(payload_crc_caught);
+            REQUIRE(header_crc_caught);
          }
       }
    }
