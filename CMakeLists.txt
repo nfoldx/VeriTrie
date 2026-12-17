@@ -22,6 +22,7 @@ add_library(veritrie
    src/merkleizer.cpp
    src/merkle_verify.cpp
    src/node_mode.cpp
+   src/pinned_handle.cpp
    src/proof_json.cpp
    src/realtime_bus.cpp
    src/store.cpp

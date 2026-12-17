@@ -1,6 +1,7 @@
 #include "bdd_lite.hpp"
 
 #include <veritrie/detail/temp_dir.hpp>
+#include <veritrie/pinned_handle.hpp>
 #include <veritrie/store.hpp>
 
 #include <atomic>
@@ -593,6 +594,124 @@ SCENARIO("Contiguous-arena Delta orders binary keys consistently and compacts ov
       REQUIRE(delta.bytes() == 0);
       delta.put(cspan("reused"), cspan("ok"));
       REQUIRE(delta.bytes() == 8);
+   }
+}
+
+SCENARIO("PinnedStatePool isolates speculative state with ExitCritical priority and zero SAL churn")
+{
+   GIVEN("a Store root, a small PinnedStatePool, and standard plus ExitCritical handles")
+   {
+      auto bview = [](std::string_view sv) noexcept -> std::span<const std::byte>
+      { return {reinterpret_cast<const std::byte*>(sv.data()), sv.size()}; };
+      auto bstr = [](const std::vector<std::byte>& v)
+      { return std::string(reinterpret_cast<const char*>(v.data()), v.size()); };
+
+      ScopedDir dir{"veritrie_pinned_handle_bdd"};
+      Store     store{dir.path, StoreConfig{.segment_bytes = 64 * 1024}, OpenMode::Temporary};
+      auto      ws = store.start_write_session();
+
+      ArtRoot base;
+      ws->upsert(base, cspan("acct/a"), cspan("100"));
+      ws->upsert(base, cspan("acct/b"), cspan("200"));
+      ws->upsert(base, cspan("acct/c"), cspan("300"));
+      while (store.art().drain_garbage(4096) > 0)
+      {
+      }
+      const auto baseline_live = store.allocator().stats().live_objects;
+
+      PinnedStatePool pool{PinnedPoolConfig{
+          .arena_capacity_bytes      = 4096,
+          .max_standard_handles      = 2,
+          .max_exit_critical_handles = 1,
+          .max_cached_arenas         = 4,
+      }};
+
+      WHEN("speculative mutations run, abort, exceed quotas, and experience pressure eviction")
+      {
+         {
+            auto h = pool.acquire(store.art(), base, StreamPriority::Standard, 128);
+            h.put(bview("acct/b"), bview("250"));
+            h.put(bview("acct/b2"), bview("260"));
+            h.erase(bview("acct/a"));
+
+            auto gb = h.get(bview("acct/b"));
+            REQUIRE(gb.has_value() && bstr(*gb) == "250");
+            REQUIRE(!h.get(bview("acct/a")).has_value());
+
+            auto lb1 = h.lower_bound(bview("acct/"));
+            REQUIRE(lb1.has_value() && bstr(lb1->key) == "acct/b" && bstr(lb1->value) == "250");
+            auto lb2 = h.lower_bound(bview("acct/b2"));
+            REQUIRE(lb2.has_value() && bstr(lb2->key) == "acct/b2");
+            auto lb3 = h.lower_bound(bview("acct/c"));
+            REQUIRE(lb3.has_value() && bstr(lb3->key) == "acct/c");
+
+            Delta delta;
+            h.export_to_delta(delta);
+            std::vector<char> dv;
+            REQUIRE(ws->get(base, delta, cspan("acct/b"), &dv) && str(dv) == "250");
+            REQUIRE(!ws->get(base, delta, cspan("acct/a"), &dv));
+
+            bool quota_hit = false;
+            try
+            {
+               h.put(bview("oversize"), std::vector<std::byte>(256, std::byte{0x42}));
+            }
+            catch (const PinnedQuotaExceeded&)
+            {
+               quota_hit = true;
+            }
+            REQUIRE(quota_hit);
+
+            h.abort();
+            REQUIRE(h.used_bytes() == 0);
+            REQUIRE(h.get(bview("acct/b")).has_value() &&
+                    bstr(*h.get(bview("acct/b"))) == "200");
+         }
+
+         auto s1 = pool.acquire(store.art(), base, StreamPriority::Standard);
+         auto s2 = pool.acquire(store.art(), base, StreamPriority::Standard);
+
+         bool std_full = false;
+         try
+         {
+            (void)pool.acquire(store.art(), base, StreamPriority::Standard);
+         }
+         catch (const PinnedQuotaExceeded&)
+         {
+            std_full = true;
+         }
+         REQUIRE(std_full);
+
+         // ExitCritical stays available even when Standard capacity is saturated
+         auto exit_h = pool.acquire(store.art(), base, StreamPriority::ExitCritical);
+         exit_h.put(bview("custody/exit"), bview("UNILATERAL_USER_EXIT"));
+
+         REQUIRE(pool.evict_standard_under_pressure(1) == 1);
+         REQUIRE(s1.is_evicted());
+         REQUIRE(!exit_h.is_evicted());
+
+         bool evicted_rejected = false;
+         try
+         {
+            s1.put(bview("blocked"), bview("fail"));
+         }
+         catch (const PinnedQuotaExceeded&)
+         {
+            evicted_rejected = true;
+         }
+         REQUIRE(evicted_rejected);
+
+         THEN("pooled arenas reuse without allocating dirty SAL objects and ExitCritical works")
+         {
+            auto st = pool.stats();
+            REQUIRE(st.arena_reuses >= 1);
+            REQUIRE(st.standard_evictions == 1);
+            REQUIRE(st.active_exit_critical == 1);
+            auto ev = exit_h.get(bview("custody/exit"));
+            REQUIRE(ev.has_value() && bstr(*ev) == "UNILATERAL_USER_EXIT");
+            REQUIRE(store.allocator().stats().live_objects == baseline_live);
+         }
+      }
    }
 }
 
