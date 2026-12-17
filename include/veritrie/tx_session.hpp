@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -118,7 +119,8 @@ namespace veritrie
       void        abort_frame();
 
       // Materializes all dirty subtrees into the root and returns a sealable CommittedTx
-      CommittedTx commit();
+      CommittedTx      commit();
+      const ChangeSet& changes() const noexcept;
 
      private:
       friend class SubtreeHandle;
@@ -159,4 +161,40 @@ namespace veritrie
                                   const CommittedTx& tx_a,
                                   const CommittedTx& tx_b,
                                   Merkleizer*        merkle = nullptr);
+
+   // Transaction functor returning `true` to commit its TxSession mutations or `false` to
+   // deterministically abort/roll back (still validating its recorded access set against prior
+   // wave writes so conditional aborts preserve strict sequential equivalence).
+   using ParallelTxFn = std::function<bool(TxSession&)>;
+
+   struct ParallelBatchConfig
+   {
+      std::size_t worker_threads = 0;  // 0 = clamp(hardware_concurrency, 1, 8); 1 = single-threaded
+   };
+
+   struct ParallelBatchStats
+   {
+      std::size_t total_txs       = 0;
+      std::size_t committed_txs   = 0;
+      std::size_t aborted_txs     = 0;
+      std::size_t conflict_reruns = 0;
+      std::size_t parallel_waves  = 0;
+   };
+
+   struct ParallelBatchResult
+   {
+      ArtRoot            post_root;
+      ChangeSet          combined_changes;
+      Checksum256        merkle_root{};
+      ParallelBatchStats stats{};
+   };
+
+   // Deterministic wave-parallel optimistic batch executor over an immutable CowArt snapshot.
+   // Guarantees bit-for-bit logical state and canonical Merkle-root equivalence with sequential
+   // execution regardless of thread count or OS scheduling order.
+   ParallelBatchResult execute_parallel_batch(CowArt&                       art,
+                                              const ArtRoot&                base_root,
+                                              std::span<const ParallelTxFn> txs,
+                                              ParallelBatchConfig           cfg    = {},
+                                              Merkleizer*                   merkle = nullptr);
 }  // namespace veritrie

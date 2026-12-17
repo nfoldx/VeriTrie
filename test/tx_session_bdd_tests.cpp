@@ -239,6 +239,234 @@ SCENARIO("3-way merge isolates exact Read-Write and Write-Write conflict loci (T
    }
 }
 
+SCENARIO("execute_parallel_batch matches sequential execution on 0%-contention multi-subtree batches")
+{
+   GIVEN("an initial CowArt world state with global config and 64 disjoint multi-subtree txs")
+   {
+      ScopedDir        dir{"tx_parallel_disjoint"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      ArtRoot base_root = art.upsert(ArtRoot{}, bspan("cfg/fee_bps"), bspan("300"));
+
+      std::vector<ParallelTxFn> batch;
+      batch.reserve(64);
+      for (int i = 0; i < 64; ++i)
+      {
+         batch.push_back(
+             [i](TxSession& tx) -> bool
+             {
+                auto fee = tx.get(bspan("cfg/fee_bps"));
+                REQUIRE(fee.has_value());
+                tx.upsert(bspan("top/tx_" + std::to_string(i)), bspan(sview(*fee)));
+
+                auto tokens = tx.open_subtree(bspan("svc/tokens"));
+                tokens.upsert(bspan("acct_" + std::to_string(i)), bspan(std::to_string(1000 + i)));
+
+                if ((i % 2) == 0)
+                {
+                   auto custody = tx.open_subtree(bspan("svc/custody"));
+                   custody.upsert(bspan("vault_" + std::to_string(i)), bspan("solvent"));
+                }
+                return true;
+             });
+      }
+
+      WHEN("executing sequentially vs. execute_parallel_batch with 1 and 4 workers")
+      {
+         ArtRoot seq_root = base_root;
+         for (const auto& fn : batch)
+         {
+            TxSession s{art, seq_root};
+            if (fn(s))
+               seq_root = s.commit().post_root;
+         }
+         const Checksum256 seq_digest = merkle.compute_root(seq_root);
+
+         const auto res_1w =
+             execute_parallel_batch(art, base_root, batch, {.worker_threads = 1}, &merkle);
+         const auto res_4w =
+             execute_parallel_batch(art, base_root, batch, {.worker_threads = 4}, &merkle);
+
+         THEN("all execution modes converge bit-for-bit with zero conflict reruns")
+         {
+            REQUIRE(res_1w.stats.total_txs == 64);
+            REQUIRE(res_1w.stats.committed_txs == 64);
+            REQUIRE(res_1w.stats.aborted_txs == 0);
+            REQUIRE(res_1w.stats.conflict_reruns == 0);
+            REQUIRE(res_1w.merkle_root == seq_digest);
+
+            REQUIRE(res_4w.stats.total_txs == 64);
+            REQUIRE(res_4w.stats.committed_txs == 64);
+            REQUIRE(res_4w.stats.aborted_txs == 0);
+            REQUIRE(res_4w.stats.conflict_reruns == 0);
+            REQUIRE(res_4w.stats.parallel_waves >= 1);
+            REQUIRE(res_4w.merkle_root == seq_digest);
+         }
+      }
+   }
+}
+
+SCENARIO(
+    "execute_parallel_batch re-runs phantom scans, conditional aborts, and stale-read exceptions "
+    "to preserve exact sequential semantics")
+{
+   GIVEN("transactions with lower_bound phantom reads, conditional abort, subtree count(), and throws")
+   {
+      ScopedDir        dir{"tx_parallel_mixed"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      ArtRoot base_root;
+      for (int i = 1; i <= 9; ++i)
+         base_root = art.upsert(base_root, bspan("item/0" + std::to_string(i)), bspan("orig"));
+
+      std::vector<ParallelTxFn> batch = {
+          [](TxSession& tx) -> bool
+          {
+             tx.upsert(bspan("item/05a"), bspan("from_tx0"));
+             return true;
+          },
+          [](TxSession& tx) -> bool
+          {
+             // Speculatively finds item/06 before tx0 runs; phantom overlap must trigger rerun.
+             auto found = tx.lower_bound(bspan("item/05a"), 5);
+             tx.upsert(bspan("seen/tx1"), bspan(found ? sview(found->key) : std::string_view("none")));
+             return true;
+          },
+          [](TxSession& tx) -> bool
+          {
+             tx.upsert(bspan("gate/flag"), bspan("open"));
+             return true;
+          },
+          [](TxSession& tx) -> bool
+          {
+             // Speculatively returns false (conditional abort); must rerun after tx2 and commit!
+             auto flag = tx.get(bspan("gate/flag"));
+             if (!flag || sview(*flag) != "open")
+                return false;
+             auto pool = tx.open_subtree(bspan("svc/pool"));
+             pool.upsert(bspan("entry"), bspan("funded"));
+             return true;
+          },
+          [](TxSession& tx) -> bool
+          {
+             // Speculatively throws because svc/pool is empty; count() tracks namespace read
+             // so rerun after tx3 succeeds cleanly without propagating stale throw.
+             auto pool = tx.open_subtree(bspan("svc/pool"));
+             if (pool.count() == 0)
+                throw std::runtime_error("pool_empty_stale_read");
+             tx.upsert(bspan("pool/status"), bspan("count_" + std::to_string(pool.count())));
+             return true;
+          },
+          [](TxSession& tx) -> bool
+          {
+             // Intentional unconditional abort; write must never leak.
+             tx.upsert(bspan("should/never/exist"), bspan("leaked"));
+             return false;
+          },
+      };
+
+      WHEN("comparing sequential execution vs. 4-thread parallel execution")
+      {
+         ArtRoot seq_root = base_root;
+         for (const auto& fn : batch)
+         {
+            TxSession s{art, seq_root};
+            if (fn(s))
+               seq_root = s.commit().post_root;
+         }
+         const Checksum256 seq_digest = merkle.compute_root(seq_root);
+
+         const auto res_par =
+             execute_parallel_batch(art, base_root, batch, {.worker_threads = 4}, &merkle);
+
+         THEN("phantom scans, conditional aborts, and stale throws match sequential state identically")
+         {
+            REQUIRE(res_par.stats.committed_txs == 5);
+            REQUIRE(res_par.stats.aborted_txs == 1);
+            REQUIRE(res_par.stats.conflict_reruns > 0);
+            REQUIRE(res_par.merkle_root == seq_digest);
+            REQUIRE(sview(art.get(res_par.post_root, bspan("seen/tx1")).value()) == "item/05a");
+            REQUIRE(sview(art.get(res_par.post_root, bspan("pool/status")).value()) == "count_1");
+            REQUIRE(!art.get(res_par.post_root, bspan("should/never/exist")).has_value());
+         }
+      }
+
+      WHEN("a valid transaction genuinely throws on fresh committed state")
+      {
+         std::vector<ParallelTxFn> throwing_batch = {
+             [](TxSession& tx) -> bool
+             {
+                tx.upsert(bspan("before/throw"), bspan("ok"));
+                return true;
+             },
+             [](TxSession&) -> bool { throw std::runtime_error("genuine_abort"); },
+         };
+
+         bool caught = false;
+         try
+         {
+            (void)execute_parallel_batch(art, base_root, throwing_batch, {.worker_threads = 2});
+         }
+         catch (const std::runtime_error& e)
+         {
+            caught = (std::string_view(e.what()) == "genuine_abort");
+         }
+
+         THEN("the genuine exception propagates deterministically after worker join")
+         {
+            REQUIRE(caught);
+         }
+      }
+   }
+}
+
+SCENARIO("execute_parallel_batch converges deterministically under 100% hot-key contention")
+{
+   GIVEN("48 transactions incrementing the same hot counter key")
+   {
+      ScopedDir        dir{"tx_parallel_hot"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      ArtRoot base_root = art.upsert(ArtRoot{}, bspan("hot/counter"), bspan("0"));
+
+      std::vector<ParallelTxFn> hot_batch(48, [](TxSession& tx) -> bool {
+         auto cur = tx.get(bspan("hot/counter"));
+         int  val = cur ? std::stoi(std::string(sview(*cur))) : 0;
+         tx.upsert(bspan("hot/counter"), bspan(std::to_string(val + 1)));
+         return true;
+      });
+
+      WHEN("running with 4 worker threads")
+      {
+         const auto res =
+             execute_parallel_batch(art, base_root, hot_batch, {.worker_threads = 4}, &merkle);
+
+         ArtRoot seq_root = base_root;
+         for (const auto& fn : hot_batch)
+         {
+            TxSession s{art, seq_root};
+            if (fn(s))
+               seq_root = s.commit().post_root;
+         }
+
+         THEN("all 48 increments serialize deterministically with identical root and counter")
+         {
+            REQUIRE(res.stats.committed_txs == 48);
+            REQUIRE(res.stats.aborted_txs == 0);
+            REQUIRE(res.stats.conflict_reruns > 0);
+            REQUIRE(sview(art.get(res.post_root, bspan("hot/counter")).value()) == "48");
+            REQUIRE(res.merkle_root == merkle.compute_root(seq_root));
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie Transactional Subtrees + Commutative 3-Way Merge BDD Suite");

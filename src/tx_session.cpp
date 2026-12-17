@@ -3,10 +3,13 @@
 #include "detail/bytes.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace veritrie
 {
@@ -137,6 +140,81 @@ namespace veritrie
             probe = std::move(next_probe);
          }
          return dst_root;
+      }
+
+      // Apply all non-conflicting write intervals recorded in `src_changes` from `src_root` onto `dst_root`.
+      ArtRoot splice_tx_writes(CowArt&          art,
+                               ArtRoot          dst_root,
+                               const ArtRoot&   src_root,
+                               const ChangeSet& src_changes)
+      {
+         for (const auto& rb : src_changes.ranges())
+         {
+            if (!rb.is_write || rb.lower.empty())
+               continue;
+
+            const auto domain = std::to_integer<std::uint8_t>(rb.lower[0]);
+            if (domain == 0x00u)
+            {
+               std::span<const std::byte> raw_lower{rb.lower.data() + 1, rb.lower.size() - 1};
+               std::span<const std::byte> raw_upper{};
+               if (!rb.upper.empty() && std::to_integer<std::uint8_t>(rb.upper[0]) == 0x00u)
+               {
+                  raw_upper = std::span<const std::byte>{rb.upper.data() + 1, rb.upper.size() - 1};
+               }
+               dst_root = splice_raw_range(art, std::move(dst_root), src_root, raw_lower, raw_upper,
+                                           /*bytes_only=*/true);
+            }
+            else if (domain == 0x01u && rb.lower.size() >= 3)
+            {
+               const std::uint16_t slen =
+                   (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(rb.lower[1])) << 8) |
+                   static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(rb.lower[2]));
+               const std::size_t hdr_len = 3u + slen;
+               if (rb.lower.size() < hdr_len)
+                  continue;
+
+               std::span<const std::byte> sub_key{rb.lower.data() + 3, slen};
+               std::span<const std::byte> ns_prefix{rb.lower.data(), hdr_len};
+               std::span<const std::byte> inner_lower{rb.lower.data() + hdr_len,
+                                                      rb.lower.size() - hdr_len};
+               std::span<const std::byte> inner_upper{};
+               if (!rb.upper.empty() && starts_with(rb.upper, ns_prefix))
+               {
+                  inner_upper = std::span<const std::byte>{rb.upper.data() + hdr_len,
+                                                           rb.upper.size() - hdr_len};
+               }
+
+               ArtRoot dst_sub = art.get_subtree(dst_root, sub_key).value_or(ArtRoot{});
+               ArtRoot src_sub = art.get_subtree(src_root, sub_key).value_or(ArtRoot{});
+               dst_sub = splice_raw_range(art, std::move(dst_sub), src_sub, inner_lower,
+                                          inner_upper, /*bytes_only=*/false);
+               dst_root = art.upsert_subtree(dst_root, sub_key, dst_sub);
+            }
+         }
+         return dst_root;
+      }
+
+      // Checks whether any committed write interval in `prior_writes` overlaps any read or write
+      // interval in `tx_access`, preserving sequential return values and conditional aborts.
+      bool has_conflict_with_writes(std::span<const AccessRange> prior_writes,
+                                    const ChangeSet&             tx_access) noexcept
+      {
+         for (const auto& ra : prior_writes)
+         {
+            if (!ra.is_write)
+               continue;
+            for (const auto& rb : tx_access.ranges())
+            {
+               const auto& max_lower =
+                   (lex_compare(ra.lower, rb.lower) >= 0) ? ra.lower : rb.lower;
+               const auto& min_upper =
+                   (upper_compare(ra.upper, rb.upper) <= 0) ? ra.upper : rb.upper;
+               if (lower_lt_upper(max_lower, min_upper))
+                  return true;
+            }
+         }
+         return false;
       }
    }  // namespace
 
@@ -378,6 +456,7 @@ namespace veritrie
    {
       std::optional<ArtRoot> scratch;
       const ArtRoot*         sub = _session->_impl->peek_or_load_subtree(_subtree_key, scratch);
+      _session->_impl->changes.on_max(encode_subtree_ns(_subtree_key), false, {});
       return _session->_impl->art.count(*sub);
    }
 
@@ -545,6 +624,11 @@ namespace veritrie
       };
    }
 
+   const ChangeSet& TxSession::changes() const noexcept
+   {
+      return _impl->changes;
+   }
+
    // =========================================================================
    // Commutative 3-Way Merge (merge_transactions)
    // =========================================================================
@@ -614,51 +698,7 @@ namespace veritrie
       }
 
       // 2. Conflict-free 3-way state splice: apply tx_b's write intervals onto tx_a.post_root
-      ArtRoot merged = tx_a.post_root;
-      for (const auto& rb : cs_b.ranges())
-      {
-         if (!rb.is_write || rb.lower.empty())
-            continue;
-
-         const auto domain = std::to_integer<std::uint8_t>(rb.lower[0]);
-         if (domain == 0x00u)
-         {
-            std::span<const std::byte> raw_lower{rb.lower.data() + 1, rb.lower.size() - 1};
-            std::span<const std::byte> raw_upper{};
-            if (!rb.upper.empty() && std::to_integer<std::uint8_t>(rb.upper[0]) == 0x00u)
-            {
-               raw_upper = std::span<const std::byte>{rb.upper.data() + 1, rb.upper.size() - 1};
-            }
-            merged = splice_raw_range(art, std::move(merged), tx_b.post_root, raw_lower, raw_upper,
-                                      /*bytes_only=*/true);
-         }
-         else if (domain == 0x01u && rb.lower.size() >= 3)
-         {
-            const std::uint16_t slen =
-                (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(rb.lower[1])) << 8) |
-                static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(rb.lower[2]));
-            const std::size_t hdr_len = 3u + slen;
-            if (rb.lower.size() < hdr_len)
-               continue;
-
-            std::span<const std::byte> sub_key{rb.lower.data() + 3, slen};
-            std::span<const std::byte> ns_prefix{rb.lower.data(), hdr_len};
-            std::span<const std::byte> inner_lower{rb.lower.data() + hdr_len,
-                                                   rb.lower.size() - hdr_len};
-            std::span<const std::byte> inner_upper{};
-            if (!rb.upper.empty() && starts_with(rb.upper, ns_prefix))
-            {
-               inner_upper = std::span<const std::byte>{rb.upper.data() + hdr_len,
-                                                        rb.upper.size() - hdr_len};
-            }
-
-            ArtRoot dst_sub = art.get_subtree(merged, sub_key).value_or(ArtRoot{});
-            ArtRoot src_sub = art.get_subtree(tx_b.post_root, sub_key).value_or(ArtRoot{});
-            dst_sub = splice_raw_range(art, std::move(dst_sub), src_sub, inner_lower, inner_upper,
-                                       /*bytes_only=*/false);
-            merged  = art.upsert_subtree(merged, sub_key, dst_sub);
-         }
-      }
+      ArtRoot merged = splice_tx_writes(art, tx_a.post_root, tx_b.post_root, cs_b);
 
       ChangeSet merged_changes = cs_a;
       merged_changes.append_all(cs_b);
@@ -672,6 +712,178 @@ namespace veritrie
                                      .changes   = std::move(merged_changes)},
           .merkle_root = mroot,
           .conflict    = std::nullopt,
+      };
+   }
+
+   ParallelBatchResult execute_parallel_batch(CowArt&                       art,
+                                              const ArtRoot&                base_root,
+                                              std::span<const ParallelTxFn> txs,
+                                              ParallelBatchConfig           cfg,
+                                              Merkleizer*                   merkle)
+   {
+      if (txs.empty())
+      {
+         return ParallelBatchResult{
+             .post_root        = base_root,
+             .combined_changes = {},
+             .merkle_root      = merkle ? merkle->compute_root(base_root) : Checksum256{},
+             .stats            = {.total_txs = 0},
+         };
+      }
+
+      const std::size_t hw = std::thread::hardware_concurrency();
+      const std::size_t threads =
+          cfg.worker_threads == 0 ? std::clamp<std::size_t>(hw == 0 ? 1 : hw, 1, 8)
+                                  : cfg.worker_threads;
+      const std::size_t min_win = std::max<std::size_t>(1, threads);
+      const std::size_t max_win = std::max<std::size_t>(min_win, threads * 8);
+      std::size_t       window =
+          std::min<std::size_t>(txs.size(), std::max<std::size_t>(min_win, threads * 4));
+
+      ArtRoot            current_root = base_root;
+      ChangeSet          combined_changes;
+      ParallelBatchStats stats{.total_txs = txs.size()};
+
+      struct WaveOutcome
+      {
+         bool               want_commit = false;
+         CommittedTx        committed{};
+         ChangeSet          aborted_changes{};
+         std::exception_ptr err{};
+      };
+
+      std::size_t cursor = 0;
+      while (cursor < txs.size())
+      {
+         ++stats.parallel_waves;
+         const std::size_t wave_end = std::min(txs.size(), cursor + window);
+         const std::size_t wave_len = wave_end - cursor;
+
+         std::vector<WaveOutcome> outcomes(wave_len);
+
+         auto run_one = [&](std::size_t k)
+         {
+            auto& out = outcomes[k];
+            try
+            {
+               TxSession session{art, current_root};
+               try
+               {
+                  if (txs[cursor + k](session))
+                  {
+                     out.committed   = session.commit();
+                     out.want_commit = true;
+                  }
+                  else
+                  {
+                     out.aborted_changes = session.changes();
+                     out.aborted_changes.normalize();
+                  }
+               }
+               catch (...)
+               {
+                  out.err             = std::current_exception();
+                  out.aborted_changes = session.changes();
+                  out.aborted_changes.normalize();
+               }
+            }
+            catch (...)
+            {
+               out.err = std::current_exception();
+            }
+         };
+
+         const std::size_t num_workers = std::min(threads, wave_len);
+         if (num_workers <= 1)
+         {
+            for (std::size_t k = 0; k < wave_len; ++k)
+               run_one(k);
+         }
+         else
+         {
+            std::atomic<std::size_t> next_k{0};
+            std::vector<std::thread> workers;
+            workers.reserve(num_workers);
+            for (std::size_t w = 0; w < num_workers; ++w)
+            {
+               workers.emplace_back(
+                   [&]()
+                   {
+                      while (true)
+                      {
+                         const std::size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                         if (k >= wave_len)
+                            break;
+                         run_one(k);
+                      }
+                   });
+            }
+            for (auto& t : workers)
+               t.join();
+         }
+
+         std::vector<AccessRange> wave_writes;
+         std::size_t              retired      = 0;
+         bool                     hit_conflict = false;
+
+         for (std::size_t k = 0; k < wave_len; ++k)
+         {
+            auto& out = outcomes[k];
+            if (!wave_writes.empty())
+            {
+               const ChangeSet& accessed =
+                   (out.want_commit && !out.err) ? out.committed.changes : out.aborted_changes;
+               if (has_conflict_with_writes(wave_writes, accessed))
+               {
+                  stats.conflict_reruns += (wave_len - k);
+                  if (k <= 1)
+                     window = std::max(min_win, window / 2);
+                  hit_conflict = true;
+                  break;
+               }
+            }
+
+            ++retired;
+            if (out.err)
+               std::rethrow_exception(out.err);
+
+            if (!out.want_commit)
+            {
+               ++stats.aborted_txs;
+               continue;
+            }
+
+            ++stats.committed_txs;
+            if (wave_writes.empty())
+            {
+               current_root = std::move(out.committed.post_root);
+            }
+            else
+            {
+               current_root = splice_tx_writes(
+                   art, std::move(current_root), out.committed.post_root, out.committed.changes);
+            }
+
+            for (const auto& r : out.committed.changes.ranges())
+            {
+               if (r.is_write)
+                  wave_writes.push_back(r);
+            }
+            combined_changes.append_all(out.committed.changes);
+         }
+
+         cursor += retired;
+         if (!hit_conflict)
+            window = std::min(max_win, window * 2);
+      }
+
+      combined_changes.normalize();
+      Checksum256 mroot = merkle ? merkle->compute_root(current_root) : Checksum256{};
+      return ParallelBatchResult{
+          .post_root        = std::move(current_root),
+          .combined_changes = std::move(combined_changes),
+          .merkle_root      = mroot,
+          .stats            = stats,
       };
    }
 }  // namespace veritrie
