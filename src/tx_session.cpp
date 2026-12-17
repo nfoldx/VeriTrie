@@ -282,12 +282,9 @@ namespace veritrie
       if (_ranges.empty())
          return;
 
-      // Sort by (lower, is_write, upper) and coalesce ONLY ranges with the same `is_write`
-      // mode, or keep read vs write fidelity? Wait: if a transaction both reads AND writes
-      // key K, keeping write=true on K is exact; HOWEVER, coalescing an adjacent READ scan
-      // [order/15, order/30\x00) with a WRITE [order/30\x00, ...) must NOT promote the read scan
-      // into a write range (otherwise splicing would delete unread keys in the read scan!).
-      // Therefore we coalesce overlapping/adjacent ranges ONLY when `out->is_write == pos->is_write`!
+      // Partition by `is_write` (reads first, writes second) and coalesce only ranges sharing
+      // the same `is_write` mode. Promoting an adjacent read scan into a write interval would
+      // cause 3-way state splicing to overwrite/delete unread keys inside the read scan.
       std::sort(_ranges.begin(), _ranges.end(),
                 [](const AccessRange& a, const AccessRange& b)
                 {
