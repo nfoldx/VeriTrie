@@ -100,6 +100,13 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
             auto reopened_bundle = reopened.prove_key(bspan("order/2"));
             REQUIRE(reopened_bundle.anchor.state_root == c3->state_root);
             REQUIRE(verify_anchored_proof(reopened_bundle));
+
+            // Next 3 commits advance cleanly and seal checkpoint 6 on durable Anchor store
+            REQUIRE(!reopened.commit_kv(bspan("order/4"), bspan("paid:6000")).has_value());
+            REQUIRE(!reopened.commit_kv(bspan("order/5"), bspan("paid:7500")).has_value());
+            auto c6 = reopened.commit_kv(bspan("order/6"), bspan("paid:9000"));
+            REQUIRE(c6.has_value() && c6->commit_seq == 6);
+            REQUIRE(reopened.prove_key(bspan("order/6")).anchor.state_root == c6->state_root);
          }
       }
    }

@@ -72,14 +72,21 @@ namespace veritrie
 
       static constexpr std::string_view kCommitsKey = "veritrie.mode.commits";
 
+      static SyncPolicy resolve_sync_policy(const NodeModeConfig& cfg) noexcept
+      {
+         if (cfg.mode == NodeExecutionMode::Bft || cfg.sync_wal_on_commit)
+            return SyncPolicy::Full;
+         if (cfg.mode == NodeExecutionMode::Anchor)
+            return SyncPolicy::Flush;
+         return SyncPolicy::None;
+      }
+
       Impl(const std::filesystem::path& data_dir, NodeModeConfig config)
           : cfg(std::move(config)),
             store(make_store_dir(data_dir, cfg),
                   StoreConfig{
                       .segment_bytes = cfg.segment_bytes,
-                      .sync          = ((cfg.mode == NodeExecutionMode::Bft) || cfg.sync_wal_on_commit)
-                                           ? SyncPolicy::Full
-                                           : SyncPolicy::None,
+                      .sync          = resolve_sync_policy(cfg),
                   },
                   OpenMode::Create),
             dwal(data_dir / "wal",
@@ -118,7 +125,7 @@ namespace veritrie
       CheckpointRecord emit_checkpoint()
       {
          current_root         = dwal.flush(kDefaultRootId, true);
-         const bool must_sync = (cfg.mode == NodeExecutionMode::Bft) || cfg.sync_wal_on_commit;
+         const bool must_sync = (cfg.mode != NodeExecutionMode::Standalone) || cfg.sync_wal_on_commit;
          persist_snapshot(must_sync);
          auto             root = merkleizer.compute_root(current_root);
          CheckpointRecord rec{
