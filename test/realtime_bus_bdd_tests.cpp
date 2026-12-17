@@ -161,6 +161,69 @@ SCENARIO("Action gateway and realtime query parsers enforce strict route validat
    }
 }
 
+SCENARIO("RealtimeEventBus::publish_diff_commit emits offline-verifiable veritrie.diff_proof.v1 SSE frames")
+{
+   GIVEN("an initialized CowArt store and a RealtimeEventBus subscriber with include_proof=true")
+   {
+      veritrie::detail::ScopedTempDir dir{"realtime_diff_bus"};
+      SegmentAllocator                sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt                          art{sal};
+      Merkleizer                      merkle{art};
+
+      ArtRoot pre_root = art.upsert(ArtRoot{}, bspan("drop/42/pistachio"), bspan("v1"));
+      pre_root         = art.upsert(pre_root, bspan("drop/42/saffron"), bspan("v1"));
+
+      ArtRoot post_root = art.upsert(pre_root, bspan("drop/42/bastani"), bspan("v2"));
+      post_root         = art.remove(post_root, bspan("drop/42/pistachio")).first;
+
+      auto                          bus = std::make_shared<RealtimeEventBus>(16);
+      std::vector<TableChangeEvent> received;
+      auto                          sub = bus->subscribe(
+          SubscriptionFilter{
+              .service       = "tokens",
+              .table         = "AssetPoolTable",
+              .key_prefix    = {std::byte{'d'}, std::byte{'r'}, std::byte{'o'}, std::byte{'p'},
+                                std::byte{'/'}, std::byte{'4'}, std::byte{'2'}, std::byte{'/'}},
+              .include_proof = true,
+          },
+          [&](const TableChangeEvent& ev) { received.push_back(ev); });
+
+      WHEN("a read-only ChangeSet and a write ChangeSet are passed to publish_diff_commit")
+      {
+         ChangeSet ro;
+         ro.on_read(bspan("drop/42/pistachio"));
+         auto seq_ro = bus->publish_diff_commit(54, "tokens", "AssetPoolTable", ro, merkle,
+                                                pre_root, pre_root, BlockHeaderAnchor{}, false);
+
+         ChangeSet writes;
+         writes.on_write(bspan("drop/42/bastani"));
+         writes.on_write(bspan("drop/42/pistachio"));
+         auto seq_wr = bus->publish_diff_commit(
+             55, "tokens", "AssetPoolTable", writes, merkle, pre_root, post_root,
+             BlockHeaderAnchor{.block_id = std::string(64, 'c'), .producer = "dal"},
+             /*redact_values=*/true);
+
+         THEN("read-only commit is skipped and write commit emits verifiable redacted diff_proof.v1")
+         {
+            REQUIRE(!seq_ro.has_value());
+            REQUIRE(seq_wr.has_value() && *seq_wr == 1);
+            REQUIRE(received.size() == 1);
+            REQUIRE(!received[0].proof_json.empty());
+
+            const auto parsed = anchored_diff_proof_from_json(received[0].proof_json);
+            REQUIRE(parsed.has_value());
+            REQUIRE(parsed->version == kAnchoredDiffProofVersion);
+            REQUIRE(parsed->anchor.block_num == 55);
+            REQUIRE(verify_anchored_diff_proof(*parsed));
+
+            const std::string sse = format_sse_frame(received[0], true);
+            REQUIRE(sse.find("\"merkleProof\":") != std::string::npos);
+            REQUIRE(sse.find("veritrie.diff_proof.v1") != std::string::npos);
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie RealtimeEventBus & Action Gateway BDD Suite");

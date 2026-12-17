@@ -522,6 +522,40 @@ namespace veritrie
       return event.seq_id;
    }
 
+   std::optional<std::uint64_t> RealtimeEventBus::publish_diff_commit(
+       std::uint64_t     block_num,
+       std::string       service,
+       std::string       table,
+       const ChangeSet&  changes,
+       Merkleizer&       merkle,
+       const ArtRoot&    pre_root,
+       const ArtRoot&    post_root,
+       BlockHeaderAnchor anchor,
+       bool              redact_values)
+   {
+      bool has_write = false;
+      for (const auto& r : changes.ranges())
+      {
+         if (r.is_write)
+         {
+            has_write = true;
+            break;
+         }
+      }
+      if (!has_write)
+         return std::nullopt;
+
+      if (anchor.block_num == 0 && block_num > 0)
+         anchor.block_num = static_cast<std::uint32_t>(block_num);
+
+      AnchoredDiffProof diff =
+          merkle.prove_diff_roots(pre_root, post_root, std::move(anchor), redact_values);
+      std::string root_hex   = checksum_to_hex(diff.anchor.state_root);
+      std::string proof_json = anchored_diff_proof_to_json(diff);
+      return publish_commit(block_num, std::move(service), std::move(table), changes,
+                            std::move(root_hex), std::move(proof_json));
+   }
+
    std::vector<TableChangeEvent> RealtimeEventBus::poll_since(const SubscriptionFilter& filter) const
    {
       std::vector<TableChangeEvent> out;

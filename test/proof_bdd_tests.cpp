@@ -315,6 +315,296 @@ SCENARIO("Merkle proof generation reuses memoized sibling summaries without re-h
    }
 }
 
+SCENARIO("Merkleizer memoization remains sound when SAL PtrAddress slots are recycled")
+{
+   GIVEN("a constrained SegmentAllocator with only 3 usable slots (max_control_slots = 4)")
+   {
+      ScopedDir        dir{"merkle_slot_recycle"};
+      SegmentAllocator sal{
+          dir.path,
+          SalConfig{.segment_bytes = 64 * 1024, .max_control_slots = 4},
+      };
+      CowArt     art{sal};
+      Merkleizer persistent{art};
+
+      WHEN("single-key trees are inserted, hashed, removed, drained, and replaced across 8 rounds")
+      {
+         std::vector<Checksum256> seen_roots;
+         for (int round = 0; round < 8; ++round)
+         {
+            // Every round writes the same key with a distinct payload into recycled SAL slots.
+            ArtRoot     r = art.upsert(ArtRoot{}, bspan("slot/key"),
+                                       bspan("payload_round_" + std::to_string(round)));
+            Checksum256 h_persistent = persistent.compute_root(r);
+
+            Merkleizer  fresh{art};
+            Checksum256 h_fresh = fresh.compute_root(r);
+
+            REQUIRE(h_persistent == h_fresh);
+            for (const auto& prev : seen_roots)
+               REQUIRE(h_persistent != prev);
+            seen_roots.push_back(h_persistent);
+
+            r = art.remove(r, bspan("slot/key")).first;
+            REQUIRE(static_cast<bool>(r) == false);
+            sal.drain_deferred_releases(64);
+         }
+
+         THEN("every recycled slot increments slot_generation and avoids stale cached digests")
+         {
+            REQUIRE(seen_roots.size() == 8);
+         }
+      }
+   }
+}
+
+SCENARIO("Redacted 3-Zone state_proof.v1 hides sensitive payloads while preserving inclusion binding")
+{
+   GIVEN("a populated CowArt state with sensitive PII-free commitment values")
+   {
+      ScopedDir        dir{"merkle_redacted_state"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      ArtRoot root;
+      for (int i = 0; i < 40; ++i)
+         root = art.upsert(root, bspan(pad_key(i)), bspan("secret_val_" + std::to_string(i)));
+
+      const Checksum256 state_root = merkle.compute_root(root);
+      const std::string key        = pad_key(17);
+      const std::string val        = "secret_val_17";
+
+      WHEN("building and serializing a redacted AnchoredMerkleProof without cleartext value")
+      {
+         AnchoredMerkleProof redacted{
+             .anchor = BlockHeaderAnchor{.block_num  = 77,
+                                         .block_id   = std::string(64, 'a'),
+                                         .producer   = "aliph",
+                                         .state_root = state_root},
+             .value_tag      = ValueTag::Bytes,
+             .value          = {},
+             .value_redacted = true,
+             .entry_hash     = Merkleizer::hash_entry(bspan(key), ValueTag::Bytes, bspan(val)),
+             .proof          = merkle.prove_inclusion(root, bspan(key)),
+         };
+
+         const std::string json   = anchored_proof_to_json(redacted);
+         const auto        parsed = anchored_proof_from_json(json);
+
+         THEN("the redacted JSON verifies offline and rejects tampering or leaked plaintext")
+         {
+            REQUIRE(json.find("\"valueHex\":\"\"") != std::string::npos);
+            REQUIRE(json.find("\"valueRedacted\":true") != std::string::npos);
+            REQUIRE(parsed.has_value());
+            REQUIRE(parsed->value_redacted);
+            REQUIRE(parsed->value.empty());
+            REQUIRE(verify_anchored_proof(*parsed));
+
+            auto wrong_digest = *parsed;
+            wrong_digest.entry_hash[0] ^= 0x01;
+            REQUIRE(!verify_anchored_proof(wrong_digest));
+
+            auto leaked_val = *parsed;
+            leaked_val.value = {std::byte{'x'}};
+            REQUIRE(!verify_anchored_proof(leaked_val));
+
+            auto cleared_flag = *parsed;
+            cleared_flag.value_redacted = false;
+            REQUIRE(!verify_anchored_proof(cleared_flag));
+         }
+      }
+   }
+}
+
+SCENARIO("MerkleRangeProof (veritrie.range_proof.v1) provides omission-resistant ordered completeness")
+{
+   GIVEN("an empty, a single-entry, and a 64-entry CowArt snapshot")
+   {
+      ScopedDir        dir{"merkle_range_proof"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      ArtRoot           empty_root;
+      const Checksum256 empty_digest = merkle.compute_root(empty_root);
+      auto              empty_range  = merkle.prove_range(empty_root, bspan("claim/00000"), {});
+      REQUIRE(Merkleizer::verify_range(empty_digest, empty_range));
+      REQUIRE(empty_range.entries.empty());
+
+      ArtRoot           single_root = art.upsert(ArtRoot{}, bspan(pad_key(42)), bspan("only_val"));
+      const Checksum256 single_digest = merkle.compute_root(single_root);
+      auto              single_hit    = merkle.prove_range(single_root, bspan(pad_key(10)), bspan(pad_key(50)));
+      auto              single_miss   = merkle.prove_range(single_root, bspan(pad_key(50)), bspan(pad_key(90)));
+      REQUIRE(Merkleizer::verify_range(single_digest, single_hit));
+      REQUIRE(single_hit.entries.size() == 1);
+      REQUIRE(Merkleizer::verify_range(single_digest, single_miss));
+      REQUIRE(single_miss.entries.empty());
+
+      ArtRoot multi_root;
+      for (int i = 0; i < 64; ++i)
+         multi_root = art.upsert(multi_root, bspan(pad_key(i * 2)), bspan("rval_" + std::to_string(i)));
+      const Checksum256 multi_digest = merkle.compute_root(multi_root);
+
+      WHEN("proving full, bounded, empty-gap, redacted, and paginated ranges")
+      {
+         auto full_p = merkle.prove_range(multi_root, {}, {}, 0, false);
+         REQUIRE(full_p.entries.size() == 64);
+         REQUIRE(Merkleizer::verify_range(multi_digest, full_p));
+
+         auto sub_p = merkle.prove_range(multi_root, bspan(pad_key(20)), bspan(pad_key(70)), 0, true);
+         REQUIRE(sub_p.entries.size() == 25);
+         for (const auto& e : sub_p.entries)
+         {
+            REQUIRE(e.value_redacted);
+            REQUIRE(e.value.empty());
+         }
+         AnchoredRangeProof anchored_sub{
+             .anchor = BlockHeaderAnchor{.block_num  = 101,
+                                         .block_id   = std::string(64, 'b'),
+                                         .producer   = "ba",
+                                         .state_root = multi_digest},
+             .proof = sub_p,
+         };
+         const auto roundtrip = anchored_range_proof_from_json(anchored_range_proof_to_json(anchored_sub));
+         REQUIRE(roundtrip.has_value());
+         REQUIRE(verify_anchored_range_proof(*roundtrip));
+
+         auto gap_p = merkle.prove_range(multi_root, bspan(pad_key(11)), bspan(pad_key(12)), 0, false);
+         REQUIRE(gap_p.entries.empty());
+         REQUIRE(Merkleizer::verify_range(multi_digest, gap_p));
+
+         auto beyond_p = merkle.prove_range(multi_root, bspan("zzzz"), {}, 0, false);
+         REQUIRE(beyond_p.entries.empty());
+         REQUIRE(Merkleizer::verify_range(multi_digest, beyond_p));
+
+         // Walk full tree via limit=11 pagination
+         std::vector<RangeProofEntry> collected;
+         std::vector<std::byte>       cursor;
+         while (true)
+         {
+            auto page = merkle.prove_range(multi_root, cursor, {}, 11, false);
+            REQUIRE(Merkleizer::verify_range(multi_digest, page));
+            collected.insert(collected.end(), page.entries.begin(), page.entries.end());
+            if (!page.has_more)
+               break;
+            cursor = page.next_key;
+         }
+         REQUIRE(collected.size() == 64);
+
+         THEN("any entry omission, reorder, or pagination flag forgery fails verification")
+         {
+            auto truncated = sub_p;
+            truncated.entries.erase(truncated.entries.begin() + 5);
+            REQUIRE(!Merkleizer::verify_range(multi_digest, truncated));
+
+            auto reordered = sub_p;
+            std::swap(reordered.entries[2], reordered.entries[3]);
+            REQUIRE(!Merkleizer::verify_range(multi_digest, reordered));
+
+            auto page1 = merkle.prove_range(multi_root, {}, {}, 11, false);
+            REQUIRE(page1.has_more);
+            auto forged_end     = page1;
+            forged_end.has_more = false;
+            forged_end.next_key.clear();
+            REQUIRE(!Merkleizer::verify_range(multi_digest, forged_end));
+
+            auto tampered_val = full_p;
+            tampered_val.entries[10].value.push_back(std::byte{'!'});
+            REQUIRE(!Merkleizer::verify_range(multi_digest, tampered_val));
+         }
+      }
+   }
+}
+
+SCENARIO("MerkleDiffProof (veritrie.diff_proof.v1) verifies pre-to-post transitions against compact Opaque skeletons")
+{
+   GIVEN("multi-branch pre_root transitions (empty->populated, mixed mutations+collapses, populated->empty)")
+   {
+      ScopedDir        dir{"merkle_diff_proof"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+      Merkleizer       merkle{art};
+
+      // 1. Empty -> populated
+      ArtRoot empty_root;
+      ArtRoot init_root;
+      for (int i = 0; i < 6; ++i)
+         init_root = art.upsert(init_root, bspan(pad_key(i)), bspan("init_" + std::to_string(i)));
+
+      auto init_diff = merkle.prove_diff_roots(
+          empty_root, init_root,
+          BlockHeaderAnchor{.block_num = 1, .block_id = std::string(64, '1'), .producer = "jim"},
+          false);
+      REQUIRE(init_diff.proof.pre_skeleton.kind == DiffProofNode::Kind::Empty);
+      REQUIRE(verify_anchored_diff_proof(init_diff));
+
+      // 2. Large tree with untouched Opaque branches + mixed upserts/deletes/split-collapses
+      ArtRoot pre_root;
+      for (int i = 0; i < 120; ++i)
+         pre_root = art.upsert(pre_root, bspan(pad_key(i)), bspan("pre_" + std::to_string(i)));
+
+      ArtRoot post_root = pre_root;
+      post_root         = art.upsert(post_root, bspan(pad_key(3)), bspan("post_3"));
+      post_root         = art.upsert(post_root, bspan("claim/00003/sub"), bspan("split_child"));
+      post_root         = art.remove(post_root, bspan(pad_key(14))).first;
+      post_root         = art.remove(post_root, bspan(pad_key(15))).first;
+      post_root         = art.upsert(post_root, bspan(pad_key(999)), bspan("new_tail"));
+
+      WHEN("building clear and redacted anchored diff proofs and round-tripping JSON")
+      {
+         auto diff_clear = merkle.prove_diff_roots(
+             pre_root, post_root,
+             BlockHeaderAnchor{.block_num = 2, .block_id = std::string(64, '2'), .producer = "jim"},
+             false);
+         auto diff_redacted = merkle.prove_diff_roots(
+             pre_root, post_root,
+             BlockHeaderAnchor{.block_num = 3, .block_id = std::string(64, '3'), .producer = "jim"},
+             true);
+
+         const auto parsed_clear = anchored_diff_proof_from_json(anchored_diff_proof_to_json(diff_clear));
+         const auto parsed_redacted =
+             anchored_diff_proof_from_json(anchored_diff_proof_to_json(diff_redacted));
+
+         // 3. Populated -> empty
+         auto drain_diff = merkle.prove_diff_roots(
+             init_root, empty_root,
+             BlockHeaderAnchor{.block_num = 4, .block_id = std::string(64, '4'), .producer = "jim"},
+             false);
+
+         THEN("all valid transitions verify and adversarial skeleton/root tampering is rejected")
+         {
+            REQUIRE(parsed_clear.has_value());
+            REQUIRE(parsed_redacted.has_value());
+            REQUIRE(verify_anchored_diff_proof(*parsed_clear));
+            REQUIRE(verify_anchored_diff_proof(*parsed_redacted));
+            REQUIRE(verify_anchored_diff_proof(drain_diff));
+
+            // Tamper post anchor root
+            auto bad_post = *parsed_clear;
+            bad_post.anchor.state_root[0] ^= 0xff;
+            REQUIRE(!verify_anchored_diff_proof(bad_post));
+
+            // Tamper pre_state_root
+            auto bad_pre = *parsed_clear;
+            bad_pre.proof.pre_state_root[1] ^= 0xff;
+            REQUIRE(!verify_anchored_diff_proof(bad_pre));
+
+            // Collapse root Split into an incomplete Opaque node -> mutation enters Opaque -> MUST reject
+            auto incomplete = *parsed_clear;
+            incomplete.proof.pre_skeleton.kind = DiffProofNode::Kind::Opaque;
+            incomplete.proof.pre_skeleton.children.clear();
+            REQUIRE(!verify_anchored_diff_proof(incomplete));
+
+            // Unsorted duplicate mutations -> MUST reject
+            auto dup_mut = *parsed_clear;
+            dup_mut.proof.mutations.push_back(dup_mut.proof.mutations.front());
+            REQUIRE(!verify_anchored_diff_proof(dup_mut));
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie Canonical Merkleizer & State Proof BDD Suite");

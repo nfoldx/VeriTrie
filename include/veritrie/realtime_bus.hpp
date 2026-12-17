@@ -114,6 +114,18 @@ namespace veritrie
                                                   std::string      state_root_hex = {},
                                                   std::string      proof_json     = {});
 
+      // Builds an offline-verifiable `veritrie.diff_proof.v1` transition bundle between pre_root
+      // and post_root (if writes exist) and publishes it to subscribers.
+      std::optional<std::uint64_t> publish_diff_commit(std::uint64_t     block_num,
+                                                       std::string       service,
+                                                       std::string       table,
+                                                       const ChangeSet&  changes,
+                                                       Merkleizer&       merkle,
+                                                       const ArtRoot&    pre_root,
+                                                       const ArtRoot&    post_root,
+                                                       BlockHeaderAnchor anchor        = {},
+                                                       bool              redact_values = false);
+
       // Returns buffered matching events with seq_id > filter.last_event_id (or all buffered if unset).
       std::vector<TableChangeEvent> poll_since(const SubscriptionFilter& filter) const;
 

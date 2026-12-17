@@ -83,11 +83,58 @@ namespace
               .header_signature = "",
           });
 
+      // 6) 3-Zone redacted inclusion commitment (value withheld, entryHash proven)
+      AnchoredMerkleProof redacted_inc;
+      redacted_inc.anchor         = make_anchor();
+      redacted_inc.value_tag      = ValueTag::Bytes;
+      redacted_inc.value_redacted = true;
+      redacted_inc.entry_hash =
+          Merkleizer::hash_entry(bspan("receipt/0002"), ValueTag::Bytes,
+                                 art.get(root, bspan("receipt/0002")).value());
+      redacted_inc.proof = merkle.prove_inclusion(root, bspan("receipt/0002"));
+
+      // 7) Complete ordered range proof over receipt/*
+      AnchoredRangeProof range_proof;
+      range_proof.anchor = make_anchor();
+      range_proof.proof  = merkle.prove_range(root, bspan("receipt/"), bspan("receipt0"));
+
+      // 8) Paginated range proof with limit = 2 (hasMore = true + nextKey witness)
+      AnchoredRangeProof paginated_range;
+      paginated_range.anchor = make_anchor();
+      paginated_range.proof =
+          merkle.prove_range(root, bspan("receipt/"), bspan("receipt0"), /*limit=*/2);
+
+      // 9) Pruned empty range proof proving zero omitted keys in [receipt/0001a, receipt/0002)
+      AnchoredRangeProof empty_range;
+      empty_range.anchor = make_anchor();
+      empty_range.proof  = merkle.prove_range(root, bspan("receipt/0001a"), bspan("receipt/0002"));
+
+      // 10) Incremental transition proof (pre_state_root -> post_state_root)
+      ArtRoot post_root = root;
+      post_root         = art.upsert(post_root, bspan("receipt/0003"),
+                                     bspan("{\"amount\":300000,\"fee\":0}"));
+      post_root         = art.remove(post_root, bspan("receipt/0001/detail")).first;
+      Checksum256       post_state_root = merkle.compute_root(post_root);
+      AnchoredDiffProof diff_proof      = merkle.prove_diff_roots(
+          root, post_root,
+          BlockHeaderAnchor{
+              .block_num        = 102,
+              .block_id         = "00000066" + checksum_to_hex(post_state_root).substr(8),
+              .producer         = "qirim-ist-1",
+              .state_root       = post_state_root,
+              .header_signature = "SIG_K1_vector_102",
+          });
+
       std::cout << "{\"leafInclusion\":" << anchored_proof_to_json(leaf_inc)
                 << ",\"terminalInclusion\":" << anchored_proof_to_json(term_inc)
                 << ",\"subtreeInclusion\":" << anchored_proof_to_json(sub_inc)
                 << ",\"nonInclusion\":" << anchored_proof_to_json(absent)
-                << ",\"singleEntryInclusion\":" << anchored_proof_to_json(s_inc) << "}\n";
+                << ",\"singleEntryInclusion\":" << anchored_proof_to_json(s_inc)
+                << ",\"redactedInclusion\":" << anchored_proof_to_json(redacted_inc)
+                << ",\"rangeProof\":" << anchored_range_proof_to_json(range_proof)
+                << ",\"paginatedRangeProof\":" << anchored_range_proof_to_json(paginated_range)
+                << ",\"emptyRangeProof\":" << anchored_range_proof_to_json(empty_range)
+                << ",\"diffProof\":" << anchored_diff_proof_to_json(diff_proof) << "}\n";
 
       return 0;
    }
@@ -102,7 +149,37 @@ namespace
       }
       std::ostringstream ss;
       ss << in.rdbuf();
-      auto parsed = anchored_proof_from_json(ss.str());
+      const std::string payload = ss.str();
+
+      if (payload.find("veritrie.range_proof.v1") != std::string::npos)
+      {
+         auto parsed = anchored_range_proof_from_json(payload);
+         if (!parsed || !verify_anchored_range_proof(*parsed))
+         {
+            std::cerr << "Range proof verification FAILED\n";
+            return 1;
+         }
+         std::cout << "VERIFIED block=" << parsed->anchor.block_num
+                   << " root=" << checksum_to_hex(parsed->anchor.state_root)
+                   << " mode=range entries=" << parsed->proof.entries.size() << "\n";
+         return 0;
+      }
+
+      if (payload.find("veritrie.diff_proof.v1") != std::string::npos)
+      {
+         auto parsed = anchored_diff_proof_from_json(payload);
+         if (!parsed || !verify_anchored_diff_proof(*parsed))
+         {
+            std::cerr << "Diff proof verification FAILED\n";
+            return 1;
+         }
+         std::cout << "VERIFIED block=" << parsed->anchor.block_num
+                   << " root=" << checksum_to_hex(parsed->anchor.state_root)
+                   << " mode=diff mutations=" << parsed->proof.mutations.size() << "\n";
+         return 0;
+      }
+
+      auto parsed = anchored_proof_from_json(payload);
       if (!parsed)
       {
          std::cerr << "Invalid anchored proof JSON\n";

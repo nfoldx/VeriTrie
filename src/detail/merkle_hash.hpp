@@ -2,8 +2,11 @@
 
 #include <veritrie/proof.hpp>
 
+#include "bytes.hpp"
+
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -225,5 +228,106 @@ namespace veritrie::detail
          cur_core = hash_split_core(step.has_terminal, step.terminal_hash, merged);
       }
       return hash_root_envelope(proof.steps[0].edge_prefix, cur_core);
+   }
+
+   // Exact closed-left, open-right boundary predicates on [lower, upper) (empty upper = +inf).
+   inline bool leaf_outside_range(std::span<const std::byte> key,
+                                  std::span<const std::byte> lower,
+                                  std::span<const std::byte> upper) noexcept
+   {
+      if (lex_compare(key, lower) < 0)
+         return true;
+      if (!upper.empty() && lex_compare(key, upper) >= 0)
+         return true;
+      return false;
+   }
+
+   // Returns true iff NO byte string starting with `prefix` can ever lie inside [lower, upper).
+   inline bool subtree_outside_range(std::span<const std::byte> prefix,
+                                     std::span<const std::byte> lower,
+                                     std::span<const std::byte> upper) noexcept
+   {
+      if (lex_compare(prefix, lower) < 0 && !starts_with(lower, prefix))
+         return true;
+      if (!upper.empty() && lex_compare(prefix, upper) >= 0)
+         return true;
+      return false;
+   }
+
+   struct CanonicalDigestEntry
+   {
+      std::span<const std::byte> key;
+      Checksum256                entry_hash{};
+   };
+
+   struct CanonicalDigestSummary
+   {
+      std::uint64_t          count = 0;
+      std::vector<std::byte> edge_prefix;
+      Checksum256            core_hash{};
+   };
+
+   // Fold a sorted slice of (key, entry_digest) pairs into its unique canonical Patricia node
+   // summary starting at `depth`. Shared by prover and offline verifiers so range-proof interior
+   // subtrees reconstruct identically with zero extra proof nodes.
+   inline CanonicalDigestSummary summarize_canonical_digests(
+       std::span<const CanonicalDigestEntry> slice,
+       std::size_t                           depth)
+   {
+      if (slice.size() == 1)
+      {
+         const auto& e = slice[0];
+         return CanonicalDigestSummary{
+             .count       = 1,
+             .edge_prefix = {e.key.begin() + static_cast<std::ptrdiff_t>(depth), e.key.end()},
+             .core_hash   = e.entry_hash,
+         };
+      }
+
+      const auto& first_k = slice.front().key;
+      const auto& last_k  = slice.back().key;
+      const auto  max_lcp = std::min(first_k.size(), last_k.size());
+      std::size_t lcp     = 0;
+      while (depth + lcp < max_lcp && first_k[depth + lcp] == last_k[depth + lcp])
+         ++lcp;
+
+      const std::size_t split_pos    = depth + lcp;
+      bool              has_terminal = false;
+      Checksum256       term_hash{};
+      std::size_t       idx = 0;
+
+      if (slice[0].key.size() == split_pos)
+      {
+         has_terminal = true;
+         term_hash    = slice[0].entry_hash;
+         idx          = 1;
+      }
+
+      std::vector<MerkleSibling> children;
+      while (idx < slice.size())
+      {
+         const auto        b     = std::to_integer<std::uint8_t>(slice[idx].key[split_pos]);
+         const std::size_t start = idx;
+         while (idx < slice.size() &&
+                std::to_integer<std::uint8_t>(slice[idx].key[split_pos]) == b)
+         {
+            ++idx;
+         }
+         CanonicalDigestSummary csum =
+             summarize_canonical_digests(slice.subspan(start, idx - start), split_pos + 1);
+         children.push_back(MerkleSibling{
+             .branch_byte = b,
+             .is_leaf     = (csum.count == 1),
+             .edge_prefix = std::move(csum.edge_prefix),
+             .core_hash   = csum.core_hash,
+         });
+      }
+
+      return CanonicalDigestSummary{
+          .count       = slice.size(),
+          .edge_prefix = {first_k.begin() + static_cast<std::ptrdiff_t>(depth),
+                          first_k.begin() + static_cast<std::ptrdiff_t>(split_pos)},
+          .core_hash   = hash_split_core(has_terminal, term_hash, children),
+      };
    }
 }  // namespace veritrie::detail
