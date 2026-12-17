@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -547,124 +548,257 @@ namespace veritrie
    // Delta
    // =========================================================================
 
+   namespace
+   {
+      bool delta_bytes_lt(std::string_view a, std::string_view b) noexcept
+      {
+         const std::size_t n = std::min(a.size(), b.size());
+         if (n > 0)
+         {
+            const int c = std::memcmp(a.data(), b.data(), n);
+            if (c != 0)
+               return c < 0;
+         }
+         return a.size() < b.size();
+      }
+   }  // namespace
+
    void Delta::set_quota_bytes(std::size_t quota_bytes)
    {
       _quota_bytes = quota_bytes;
    }
 
+   std::size_t Delta::lower_bound_index(std::string_view key) const noexcept
+   {
+      auto it = std::lower_bound(_entries.begin(), _entries.end(), key,
+                                 [&](const EntrySlot& slot, std::string_view target)
+                                 { return delta_bytes_lt(key_view(slot), target); });
+      return static_cast<std::size_t>(it - _entries.begin());
+   }
+
+   bool Delta::contains_key(std::string_view key) const noexcept
+   {
+      const std::size_t idx = lower_bound_index(key);
+      return idx < _entries.size() && key_view(_entries[idx]) == key;
+   }
+
+   void Delta::compact_arena_if_needed()
+   {
+      if (_marking || _arena.size() <= 65536u || _arena.size() <= 4u * std::max<std::uint64_t>(_bytes, 1u))
+         return;
+
+      std::vector<char> compacted;
+      compacted.reserve(static_cast<std::size_t>(_bytes) + 64u);
+      for (auto& slot : _entries)
+      {
+         const auto k        = key_view(slot);
+         const auto v        = val_view(slot);
+         const auto new_koff = static_cast<std::uint32_t>(compacted.size());
+         compacted.insert(compacted.end(), k.begin(), k.end());
+         const auto new_voff = static_cast<std::uint32_t>(compacted.size());
+         if (!slot.tombstone && !v.empty())
+            compacted.insert(compacted.end(), v.begin(), v.end());
+         slot.key_off = new_koff;
+         slot.val_off = slot.tombstone ? 0u : new_voff;
+      }
+      _arena.swap(compacted);
+   }
+
    void Delta::put(std::span<const char> key, std::span<const char> val)
    {
       const std::string_view k{key.data(), key.size()};
-      auto                   it = _entries.find(k);
-      const std::uint64_t    old_bytes =
-          (it == _entries.end())
-                 ? 0
-                 : (it->first.size() + (it->second.tombstone ? 0 : it->second.value.size()));
+      const std::size_t      idx   = lower_bound_index(k);
+      const bool             found = idx < _entries.size() && key_view(_entries[idx]) == k;
+
+      const std::uint64_t old_bytes =
+          !found ? 0
+                 : (static_cast<std::uint64_t>(_entries[idx].key_len) +
+                    (_entries[idx].tombstone ? 0 : static_cast<std::uint64_t>(_entries[idx].val_len)));
       const std::uint64_t new_bytes  = key.size() + val.size();
       const std::uint64_t next_bytes = _bytes - old_bytes + new_bytes;
       if (_quota_bytes > 0 && next_bytes > _quota_bytes)
          throw DeltaQuotaExceeded("VeriTrie delta quota exceeded");
 
-      if (_marking)
+      std::uint32_t koff = 0;
+      if (found)
       {
-         UndoRecord rec;
-         rec.key        = std::string(k);
-         rec.prev_bytes = _bytes;
-         if (it != _entries.end())
-         {
-            rec.had_previous   = true;
-            rec.prev_tombstone = it->second.tombstone;
-            rec.prev_value     = it->second.value;
-         }
-         _undo.push_back(std::move(rec));
-      }
-
-      if (it == _entries.end())
-      {
-         Entry e;
-         e.tombstone = false;
-         e.value.assign(val.begin(), val.end());
-         _entries.emplace(std::string(k), std::move(e));
+         koff = _entries[idx].key_off;
       }
       else
       {
-         it->second.tombstone = false;
-         it->second.value.assign(val.begin(), val.end());
+         if (key.size() > std::numeric_limits<std::uint32_t>::max() ||
+             _arena.size() > std::numeric_limits<std::uint32_t>::max() - key.size())
+         {
+            throw DeltaQuotaExceeded("VeriTrie delta arena capacity exceeded");
+         }
+         koff = static_cast<std::uint32_t>(_arena.size());
+         _arena.insert(_arena.end(), key.begin(), key.end());
       }
+
+      if (val.size() > std::numeric_limits<std::uint32_t>::max() ||
+          _arena.size() > std::numeric_limits<std::uint32_t>::max() - val.size())
+      {
+         throw DeltaQuotaExceeded("VeriTrie delta arena capacity exceeded");
+      }
+      const std::uint32_t voff = static_cast<std::uint32_t>(_arena.size());
+      _arena.insert(_arena.end(), val.begin(), val.end());
+
+      if (_marking)
+      {
+         UndoRecord rec;
+         rec.key_off    = koff;
+         rec.key_len    = static_cast<std::uint32_t>(key.size());
+         rec.prev_bytes = _bytes;
+         if (found)
+         {
+            rec.had_previous   = true;
+            rec.prev_tombstone = _entries[idx].tombstone;
+            rec.prev_val_off   = _entries[idx].val_off;
+            rec.prev_val_len   = _entries[idx].val_len;
+         }
+         _undo.push_back(rec);
+      }
+
+      const EntrySlot slot{
+          .key_off   = koff,
+          .key_len   = static_cast<std::uint32_t>(key.size()),
+          .val_off   = voff,
+          .val_len   = static_cast<std::uint32_t>(val.size()),
+          .tombstone = false,
+      };
+      if (!found)
+         _entries.insert(_entries.begin() + static_cast<std::ptrdiff_t>(idx), slot);
+      else
+         _entries[idx] = slot;
+
       _bytes = next_bytes;
+      compact_arena_if_needed();
    }
 
    void Delta::erase(std::span<const char> key)
    {
       const std::string_view k{key.data(), key.size()};
-      auto                   it = _entries.find(k);
-      const std::uint64_t    old_bytes =
-          (it == _entries.end())
-                 ? 0
-                 : (it->first.size() + (it->second.tombstone ? 0 : it->second.value.size()));
+      const std::size_t      idx   = lower_bound_index(k);
+      const bool             found = idx < _entries.size() && key_view(_entries[idx]) == k;
+
+      const std::uint64_t old_bytes =
+          !found ? 0
+                 : (static_cast<std::uint64_t>(_entries[idx].key_len) +
+                    (_entries[idx].tombstone ? 0 : static_cast<std::uint64_t>(_entries[idx].val_len)));
       const std::uint64_t new_bytes  = key.size();
       const std::uint64_t next_bytes = _bytes - old_bytes + new_bytes;
       if (_quota_bytes > 0 && next_bytes > _quota_bytes)
          throw DeltaQuotaExceeded("VeriTrie delta quota exceeded");
 
-      if (_marking)
+      std::uint32_t koff = 0;
+      if (found)
       {
-         UndoRecord rec;
-         rec.key        = std::string(k);
-         rec.prev_bytes = _bytes;
-         if (it != _entries.end())
-         {
-            rec.had_previous   = true;
-            rec.prev_tombstone = it->second.tombstone;
-            rec.prev_value     = it->second.value;
-         }
-         _undo.push_back(std::move(rec));
-      }
-
-      if (it == _entries.end())
-      {
-         _entries.emplace(std::string(k), Entry{.tombstone = true, .value = {}});
+         koff = _entries[idx].key_off;
       }
       else
       {
-         it->second.tombstone = true;
-         it->second.value.clear();
+         if (key.size() > std::numeric_limits<std::uint32_t>::max() ||
+             _arena.size() > std::numeric_limits<std::uint32_t>::max() - key.size())
+         {
+            throw DeltaQuotaExceeded("VeriTrie delta arena capacity exceeded");
+         }
+         koff = static_cast<std::uint32_t>(_arena.size());
+         _arena.insert(_arena.end(), key.begin(), key.end());
       }
+
+      if (_marking)
+      {
+         UndoRecord rec;
+         rec.key_off    = koff;
+         rec.key_len    = static_cast<std::uint32_t>(key.size());
+         rec.prev_bytes = _bytes;
+         if (found)
+         {
+            rec.had_previous   = true;
+            rec.prev_tombstone = _entries[idx].tombstone;
+            rec.prev_val_off   = _entries[idx].val_off;
+            rec.prev_val_len   = _entries[idx].val_len;
+         }
+         _undo.push_back(rec);
+      }
+
+      const EntrySlot tomb{
+          .key_off   = koff,
+          .key_len   = static_cast<std::uint32_t>(key.size()),
+          .val_off   = 0,
+          .val_len   = 0,
+          .tombstone = true,
+      };
+      if (!found)
+         _entries.insert(_entries.begin() + static_cast<std::ptrdiff_t>(idx), tomb);
+      else
+         _entries[idx] = tomb;
+
       _bytes = next_bytes;
+      compact_arena_if_needed();
    }
 
    Delta::Mark Delta::save()
    {
       _marking = true;
-      return Mark{.log_pos = _undo.size()};
+      return Mark{.log_pos = _undo.size(), .arena_pos = _arena.size()};
    }
 
    void Delta::restore(const Mark& mark)
    {
-      if (mark.log_pos > _undo.size())
+      if (mark.log_pos > _undo.size() || mark.arena_pos > _arena.size())
          throw std::out_of_range("Invalid Delta::Mark");
       while (_undo.size() > mark.log_pos)
       {
-         UndoRecord rec = std::move(_undo.back());
+         const UndoRecord rec = _undo.back();
          _undo.pop_back();
+         const std::string_view k{rec.key_len > 0 ? (_arena.data() + rec.key_off) : "", rec.key_len};
+         const std::size_t      idx   = lower_bound_index(k);
+         const bool             found = idx < _entries.size() && key_view(_entries[idx]) == k;
          if (!rec.had_previous)
-            _entries.erase(rec.key);
+         {
+            if (found)
+               _entries.erase(_entries.begin() + static_cast<std::ptrdiff_t>(idx));
+         }
          else
-            _entries[rec.key] = Entry{.tombstone = rec.prev_tombstone, .value = std::move(rec.prev_value)};
+         {
+            const EntrySlot restored{
+                .key_off   = rec.key_off,
+                .key_len   = rec.key_len,
+                .val_off   = rec.prev_val_off,
+                .val_len   = rec.prev_val_len,
+                .tombstone = rec.prev_tombstone,
+            };
+            if (found)
+               _entries[idx] = restored;
+            else
+               _entries.insert(_entries.begin() + static_cast<std::ptrdiff_t>(idx), restored);
+         }
          _bytes = rec.prev_bytes;
       }
+      _arena.resize(mark.arena_pos);
    }
 
    void Delta::commit_all_marks() noexcept
    {
       _undo.clear();
       _marking = false;
+      compact_arena_if_needed();
    }
 
    void Delta::clear() noexcept
    {
+      constexpr std::size_t kMaxRetainedArenaCap = 1024u * 1024u;
+      constexpr std::size_t kCompactArenaCap     = 64u * 1024u;
       _entries.clear();
       _undo.clear();
+      _arena.clear();
+      if (_arena.capacity() > kMaxRetainedArenaCap)
+      {
+         std::vector<char> shrunk;
+         shrunk.reserve(kCompactArenaCap);
+         _arena.swap(shrunk);
+      }
       _marking = false;
       _bytes   = 0;
    }
@@ -1667,14 +1801,19 @@ namespace veritrie
                          std::vector<ArtRoot>* roots) const
    {
       const std::string_view k{key.data(), key.size()};
-      if (auto it = delta._entries.find(k); it != delta._entries.end())
+      const std::size_t      idx = delta.lower_bound_index(k);
+      if (idx < delta._entries.size() && delta.key_view(delta._entries[idx]) == k)
       {
-         if (it->second.tombstone)
+         const auto& slot = delta._entries[idx];
+         if (slot.tombstone)
             return false;
          if (roots)
             roots->clear();
          if (val)
-            *val = it->second.value;
+         {
+            const auto vv = delta.val_view(slot);
+            val->assign(vv.begin(), vv.end());
+         }
          return true;
       }
       return get(root, key, val, roots);
@@ -1728,10 +1867,11 @@ namespace veritrie
          auto cur = impl.art.lower_bound(root, search, 0);
          if (!cur.has_value())
             break;
-         const auto ck = std::string_view(reinterpret_cast<const char*>(cur->key.data()), cur->key.size());
+         const auto ck =
+             std::string_view(reinterpret_cast<const char*>(cur->key.data()), cur->key.size());
          if (!starts_with_chars(ck, prefix))
             break;
-         if (!delta._entries.contains(ck))
+         if (!delta.contains_key(ck))
          {
             base_cand = std::move(cur);
             break;
@@ -1740,41 +1880,46 @@ namespace veritrie
       }
 
       // Delta candidate
-      std::optional<std::pair<std::string_view, const Delta::Entry*>> delta_cand;
-      for (auto it = delta._entries.lower_bound(std::string_view{key.data(), key.size()});
-           it != delta._entries.end();
-           ++it)
+      std::optional<std::size_t> delta_slot_idx;
+      for (std::size_t i = delta.lower_bound_index(std::string_view{key.data(), key.size()});
+           i < delta._entries.size();
+           ++i)
       {
-         if (!starts_with_chars(it->first, prefix))
+         const auto dk = delta.key_view(delta._entries[i]);
+         if (!starts_with_chars(dk, prefix))
             break;
-         if (!it->second.tombstone)
+         if (!delta._entries[i].tombstone)
          {
-            delta_cand.emplace(std::string_view{it->first}, &it->second);
+            delta_slot_idx = i;
             break;
          }
       }
 
-      if (!base_cand && !delta_cand)
+      if (!base_cand && !delta_slot_idx)
          return false;
 
       bool choose_delta = !base_cand.has_value();
-      if (base_cand && delta_cand)
+      if (base_cand && delta_slot_idx)
       {
-         const std::span<const std::byte> bk = base_cand->key;
+         const auto                       dk_v = delta.key_view(delta._entries[*delta_slot_idx]);
+         const std::span<const std::byte> bk   = base_cand->key;
          const std::span<const std::byte> dk{
-             reinterpret_cast<const std::byte*>(delta_cand->first.data()),
-             delta_cand->first.size()};
+             reinterpret_cast<const std::byte*>(dk_v.data()),
+             dk_v.size()};
          choose_delta = delta_key_lt(dk, bk);
       }
 
       if (choose_delta)
       {
+         const auto& slot = delta._entries[*delta_slot_idx];
+         const auto  dk_v = delta.key_view(slot);
+         const auto  dv_v = delta.val_view(slot);
          if (key_out)
-            key_out->assign(delta_cand->first.begin(), delta_cand->first.end());
+            key_out->assign(dk_v.begin(), dk_v.end());
          if (roots_out)
             roots_out->clear();
          if (val_out)
-            *val_out = delta_cand->second->value;
+            val_out->assign(dv_v.begin(), dv_v.end());
          return true;
       }
 
@@ -1821,10 +1966,11 @@ namespace veritrie
          auto cur = impl.art.less_than(root, search, 0);
          if (!cur.has_value())
             break;
-         const auto ck = std::string_view(reinterpret_cast<const char*>(cur->key.data()), cur->key.size());
+         const auto ck =
+             std::string_view(reinterpret_cast<const char*>(cur->key.data()), cur->key.size());
          if (!starts_with_chars(ck, prefix))
             break;
-         if (!delta._entries.contains(ck))
+         if (!delta.contains_key(ck))
          {
             base_cand = std::move(cur);
             break;
@@ -1833,41 +1979,46 @@ namespace veritrie
       }
 
       // Delta candidate
-      std::optional<std::pair<std::string_view, const Delta::Entry*>> delta_cand;
-      auto it = delta._entries.lower_bound(std::string_view{key.data(), key.size()});
-      while (it != delta._entries.begin())
+      std::optional<std::size_t> delta_slot_idx;
+      std::size_t                idx = delta.lower_bound_index(std::string_view{key.data(), key.size()});
+      while (idx > 0)
       {
-         --it;
-         if (!starts_with_chars(it->first, prefix))
+         --idx;
+         const auto dk = delta.key_view(delta._entries[idx]);
+         if (!starts_with_chars(dk, prefix))
             break;
-         if (!it->second.tombstone)
+         if (!delta._entries[idx].tombstone)
          {
-            delta_cand.emplace(std::string_view{it->first}, &it->second);
+            delta_slot_idx = idx;
             break;
          }
       }
 
-      if (!base_cand && !delta_cand)
+      if (!base_cand && !delta_slot_idx)
          return false;
 
       bool choose_delta = !base_cand.has_value();
-      if (base_cand && delta_cand)
+      if (base_cand && delta_slot_idx)
       {
-         const std::span<const std::byte> bk = base_cand->key;
+         const auto                       dk_v = delta.key_view(delta._entries[*delta_slot_idx]);
+         const std::span<const std::byte> bk   = base_cand->key;
          const std::span<const std::byte> dk{
-             reinterpret_cast<const std::byte*>(delta_cand->first.data()),
-             delta_cand->first.size()};
+             reinterpret_cast<const std::byte*>(dk_v.data()),
+             dk_v.size()};
          choose_delta = delta_key_lt(bk, dk);
       }
 
       if (choose_delta)
       {
+         const auto& slot = delta._entries[*delta_slot_idx];
+         const auto  dk_v = delta.key_view(slot);
+         const auto  dv_v = delta.val_view(slot);
          if (key_out)
-            key_out->assign(delta_cand->first.begin(), delta_cand->first.end());
+            key_out->assign(dk_v.begin(), dk_v.end());
          if (roots_out)
             roots_out->clear();
          if (val_out)
-            *val_out = delta_cand->second->value;
+            val_out->assign(dv_v.begin(), dv_v.end());
          return true;
       }
 
@@ -1914,7 +2065,7 @@ namespace veritrie
                 std::string_view(reinterpret_cast<const char*>(cur->key.data()), cur->key.size());
             if (!starts_with_chars(ck, pfx_v))
                break;
-            if (!delta._entries.contains(ck))
+            if (!delta.contains_key(ck))
             {
                base_cand = std::move(cur);
                break;
@@ -1926,45 +2077,51 @@ namespace veritrie
          }
       }
 
-      std::optional<std::pair<std::string_view, const Delta::Entry*>> delta_cand;
-      auto upper = prefix_successor(to_bytes(prefix));
-      auto it    = !upper.empty()
-                       ? delta._entries.lower_bound(
-                             std::string_view{reinterpret_cast<const char*>(upper.data()), upper.size()})
-                       : delta._entries.end();
-      while (it != delta._entries.begin())
+      std::optional<std::size_t> delta_slot_idx;
+      auto                       upper = prefix_successor(to_bytes(prefix));
+      std::size_t                idx =
+          !upper.empty()
+                             ? delta.lower_bound_index(std::string_view{
+                                   reinterpret_cast<const char*>(upper.data()), upper.size()})
+                             : delta._entries.size();
+      while (idx > 0)
       {
-         --it;
-         if (!starts_with_chars(it->first, pfx_v))
+         --idx;
+         const auto dk = delta.key_view(delta._entries[idx]);
+         if (!starts_with_chars(dk, pfx_v))
             break;
-         if (!it->second.tombstone)
+         if (!delta._entries[idx].tombstone)
          {
-            delta_cand.emplace(std::string_view{it->first}, &it->second);
+            delta_slot_idx = idx;
             break;
          }
       }
 
-      if (!base_cand && !delta_cand)
+      if (!base_cand && !delta_slot_idx)
          return false;
 
       bool choose_delta = !base_cand.has_value();
-      if (base_cand && delta_cand)
+      if (base_cand && delta_slot_idx)
       {
-         const std::span<const std::byte> bk = base_cand->key;
+         const auto                       dk_v = delta.key_view(delta._entries[*delta_slot_idx]);
+         const std::span<const std::byte> bk   = base_cand->key;
          const std::span<const std::byte> dk{
-             reinterpret_cast<const std::byte*>(delta_cand->first.data()),
-             delta_cand->first.size()};
+             reinterpret_cast<const std::byte*>(dk_v.data()),
+             dk_v.size()};
          choose_delta = delta_key_lt(bk, dk);
       }
 
       if (choose_delta)
       {
+         const auto& slot = delta._entries[*delta_slot_idx];
+         const auto  dk_v = delta.key_view(slot);
+         const auto  dv_v = delta.val_view(slot);
          if (key_out)
-            key_out->assign(delta_cand->first.begin(), delta_cand->first.end());
+            key_out->assign(dk_v.begin(), dk_v.end());
          if (roots_out)
             roots_out->clear();
          if (val_out)
-            *val_out = delta_cand->second->value;
+            val_out->assign(dv_v.begin(), dv_v.end());
          return true;
       }
 
@@ -2080,13 +2237,20 @@ namespace veritrie
    {
       require_writable();
       auto& art = as_store_impl(_impl).art;
-      for (const auto& [k, entry] : delta._entries)
+      for (const auto& slot : delta._entries)
       {
+         const auto k  = delta.key_view(slot);
          const auto kb = to_bytes(std::span<const char>(k.data(), k.size()));
-         if (entry.tombstone)
+         if (slot.tombstone)
+         {
             root = art.remove(root, kb).first;
+         }
          else
-            root = art.upsert(root, kb, to_bytes(entry.value), ValueTag::Bytes);
+         {
+            const auto v = delta.val_view(slot);
+            root         = art.upsert(root, kb, to_bytes(std::span<const char>(v.data(), v.size())),
+                                      ValueTag::Bytes);
+         }
       }
    }
 

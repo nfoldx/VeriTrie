@@ -535,6 +535,67 @@ SCENARIO("Store skips duplicate set_top_root frames and finishes concurrent dura
    }
 }
 
+SCENARIO("Contiguous-arena Delta orders binary keys consistently and compacts overwrites cleanly")
+{
+   GIVEN("a Store and Delta receiving high-bit binary keys, overwrites, and nested savepoints")
+   {
+      ScopedDir dir{"veritrie_delta_arena_binary"};
+      Store     store{dir.path, StoreConfig{.segment_bytes = 64 * 1024}, OpenMode::Temporary};
+      auto      ws = store.start_write_session();
+
+      ArtRoot base;
+      const std::string k_low("\x00\x01", 2);
+      const std::string k_mid("\x7f\xff", 2);
+      const std::string k_hi("\x80\x00", 2);
+      const std::string k_max("\xff\xfe", 2);
+      ws->upsert(base, k_low, cspan("b-low"));
+      ws->upsert(base, k_hi, cspan("b-hi"));
+
+      Delta delta;
+      delta.put(k_max, cspan("d-max"));
+      delta.put(k_mid, cspan("d-mid"));
+
+      std::vector<char> k, v;
+      REQUIRE(ws->get_greater_equal(base, delta, k_low, 0, &k, &v) && str(k) == k_low);
+      REQUIRE(ws->get_greater_equal(base, delta, k_mid, 0, &k, &v) && str(v) == "d-mid");
+      REQUIRE(ws->get_less_than(base, delta, k_hi, 0, &k, &v) && str(k) == k_mid);
+      REQUIRE(ws->get_less_than(base, delta, k_max, 0, &k, &v) && str(k) == k_hi);
+
+      // Erase base key then restore across two savepoints
+      auto m1 = delta.save();
+      delta.erase(k_low);
+      delta.put(k_mid, cspan("mut-1"));
+      auto m2 = delta.save();
+      delta.put(k_hi, cspan("mut-2"));
+      delta.restore(m2);
+      REQUIRE(ws->get(base, delta, k_hi, &v) && str(v) == "b-hi");
+      REQUIRE(ws->get(base, delta, k_mid, &v) && str(v) == "mut-1");
+      REQUIRE(!ws->get(base, delta, k_low, &v));
+      delta.restore(m1);
+      REQUIRE(ws->get(base, delta, k_low, &v) && str(v) == "b-low");
+      REQUIRE(ws->get(base, delta, k_mid, &v) && str(v) == "d-mid");
+
+      delta.commit_all_marks();
+      // Repeated overwrites of single key should trigger arena compaction cleanly without quota inflation
+      delta.set_quota_bytes(4096);
+      for (int i = 0; i < 400; ++i)
+      {
+         std::string payload(512, static_cast<char>('A' + (i % 26)));
+         delta.put(cspan("hot-key"), payload);
+      }
+      REQUIRE(delta.bytes() == 14 + 7 + 512);
+      REQUIRE(ws->get(base, delta, cspan("hot-key"), &v) && v.size() == 512);
+
+      ws->apply(base, delta);
+      REQUIRE(ws->get(base, cspan("hot-key"), &v) && v.size() == 512);
+      delta.clear();
+      REQUIRE(delta.empty());
+      REQUIRE(delta.bytes() == 0);
+      delta.put(cspan("reused"), cspan("ok"));
+      REQUIRE(delta.bytes() == 8);
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie Store / Delta / Recovery / Compaction BDD Suite");

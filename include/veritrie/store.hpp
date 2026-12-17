@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,7 +57,8 @@ namespace veritrie
      public:
       struct Mark
       {
-         std::size_t log_pos = 0;
+         std::size_t log_pos   = 0;
+         std::size_t arena_pos = 0;
       };
 
       Delta() = default;
@@ -79,32 +79,47 @@ namespace veritrie
       void clear() noexcept;
 
      private:
-      struct Entry
+      struct EntrySlot
       {
-         bool              tombstone = false;
-         std::vector<char> value     = {};
+         std::uint32_t key_off   = 0;
+         std::uint32_t key_len   = 0;
+         std::uint32_t val_off   = 0;
+         std::uint32_t val_len   = 0;
+         bool          tombstone = false;
       };
 
       struct UndoRecord
       {
-         std::string       key;
-         bool              had_previous   = false;
-         bool              prev_tombstone = false;
-         std::vector<char> prev_value     = {};
-         std::uint64_t     prev_bytes     = 0;
+         std::uint32_t key_off        = 0;
+         std::uint32_t key_len        = 0;
+         std::uint32_t prev_val_off   = 0;
+         std::uint32_t prev_val_len   = 0;
+         bool          had_previous   = false;
+         bool          prev_tombstone = false;
+         std::uint64_t prev_bytes     = 0;
       };
 
-      struct StringLess
+      std::string_view key_view(const EntrySlot& s) const noexcept
       {
-         using is_transparent = void;
-         bool operator()(std::string_view a, std::string_view b) const noexcept { return a < b; }
-      };
+         return {s.key_len > 0 ? (_arena.data() + s.key_off) : "", s.key_len};
+      }
 
-      std::map<std::string, Entry, StringLess> _entries;
-      std::vector<UndoRecord>                  _undo;
-      bool                                     _marking     = false;
-      std::size_t                              _quota_bytes = 0;
-      std::uint64_t                            _bytes       = 0;
+      std::string_view val_view(const EntrySlot& s) const noexcept
+      {
+         return {(!s.tombstone && s.val_len > 0) ? (_arena.data() + s.val_off) : "",
+                 s.tombstone ? 0u : s.val_len};
+      }
+
+      std::size_t lower_bound_index(std::string_view key) const noexcept;
+      bool        contains_key(std::string_view key) const noexcept;
+      void        compact_arena_if_needed();
+
+      std::vector<char>       _arena;
+      std::vector<EntrySlot>  _entries;
+      std::vector<UndoRecord> _undo;
+      bool                    _marking     = false;
+      std::size_t             _quota_bytes = 0;
+      std::uint64_t           _bytes       = 0;
 
       friend class ReadSession;
       friend class WriteSession;
