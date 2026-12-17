@@ -4,13 +4,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 
 namespace veritrie
@@ -110,7 +114,13 @@ namespace veritrie
       CowArt&                               art;
       DwalConfig                            cfg;
       int                                   wal_fd = -1;
-      mutable std::mutex                    wal_mtx;
+      mutable std::mutex                    wal_write_mtx;
+      std::atomic<std::uint64_t>            written_seq{0};
+      mutable std::mutex                    sync_mtx;
+      mutable std::condition_variable       sync_cv;
+      std::uint64_t                         synced_seq      = 0;
+      bool                                  sync_in_flight  = false;
+      std::size_t                           waiting_syncers = 0;
       std::array<RootSlot, kMaxRoots>       roots;
 
       Impl(const std::filesystem::path& dir, CowArt& a, DwalConfig c)
@@ -172,26 +182,26 @@ namespace veritrie
          std::memcpy(frame + 8, &crc, 4);
       }
 
-      void append_wal_frame(WalOp                      op,
-                            ValueTag                   tag,
-                            std::uint16_t              root_id,
-                            std::uint64_t              epoch,
-                            std::span<const std::byte> key,
-                            std::span<const std::byte> val)
+      std::uint64_t append_wal_frame(WalOp                      op,
+                                     ValueTag                   tag,
+                                     std::uint16_t              root_id,
+                                     std::uint64_t              epoch,
+                                     std::span<const std::byte> key,
+                                     std::span<const std::byte> val)
       {
          std::vector<std::byte> frame;
          encode_wal_frame_into(frame, op, tag, root_id, epoch, key, val);
 
-         std::lock_guard lk{wal_mtx};
+         std::lock_guard lk{wal_write_mtx};
          write_all_fd(wal_fd, frame.data(), frame.size());
-         if (cfg.sync_wal_on_write)
-            ::fdatasync(wal_fd);
+         const std::uint64_t seq = written_seq.load(std::memory_order_relaxed) + 1;
+         written_seq.store(seq, std::memory_order_release);
+         return seq;
       }
 
-      void append_wal_batch(std::uint16_t                 root_id,
-                            std::uint64_t                 epoch,
-                            std::span<const DwalMutation> mutations,
-                            bool                          force_sync)
+      std::uint64_t append_wal_batch(std::uint16_t                 root_id,
+                                     std::uint64_t                 epoch,
+                                     std::span<const DwalMutation> mutations)
       {
          std::size_t total_bytes = 0;
          for (const auto& m : mutations)
@@ -206,10 +216,67 @@ namespace veritrie
                                   m.is_remove ? std::span<const std::byte>{} : m.value);
          }
 
-         std::lock_guard lk{wal_mtx};
+         std::lock_guard lk{wal_write_mtx};
          write_all_fd(wal_fd, buf.data(), buf.size());
-         if (force_sync || cfg.sync_wal_on_write)
-            ::fdatasync(wal_fd);
+         const std::uint64_t seq = written_seq.load(std::memory_order_relaxed) + 1;
+         written_seq.store(seq, std::memory_order_release);
+         return seq;
+      }
+
+      // Leader-follower group-commit barrier running ::fdatasync outside wal_write_mtx
+      // and all RootSlot locks so concurrent writers can continue appending frames.
+      void sync_to_seq(std::uint64_t target_seq, bool urgent)
+      {
+         if (target_seq == 0 || wal_fd < 0)
+            return;
+
+         std::unique_lock lk{sync_mtx};
+         if (synced_seq >= target_seq)
+            return;
+
+         ++waiting_syncers;
+         while (sync_in_flight && synced_seq < target_seq)
+            sync_cv.wait(lk);
+
+         if (synced_seq >= target_seq)
+         {
+            --waiting_syncers;
+            return;
+         }
+
+         sync_in_flight = true;
+         const std::size_t q = waiting_syncers;
+         if (cfg.adaptive_group_commit && !urgent && cfg.max_coalesce_window_us > 0 &&
+             q > cfg.coalesce_queue_threshold)
+         {
+            const auto dwell_us = std::min<std::uint32_t>(cfg.max_coalesce_window_us, 100u);
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(dwell_us));
+            lk.lock();
+         }
+
+         const std::uint64_t flush_upto =
+             std::max(target_seq, written_seq.load(std::memory_order_acquire));
+         const int fd = wal_fd;
+         lk.unlock();
+
+         int sync_err = 0;
+         while (::fdatasync(fd) != 0)
+         {
+            if (errno == EINTR)
+               continue;
+            sync_err = errno;
+            break;
+         }
+
+         lk.lock();
+         --waiting_syncers;
+         sync_in_flight = false;
+         if (sync_err == 0)
+            synced_seq = std::max(synced_seq, flush_upto);
+         sync_cv.notify_all();
+         if (sync_err != 0)
+            throw std::runtime_error("DWAL fdatasync failed");
       }
 
       void replay_wal()
@@ -332,7 +399,7 @@ namespace veritrie
          }
       }
 
-      ArtRoot drain_ro_locked(std::uint16_t root_id, RootSlot& slot)
+      ArtRoot drain_ro_locked(std::uint16_t root_id, RootSlot& slot, std::uint64_t* out_wal_seq = nullptr)
       {
          if (slot.ro.empty())
             return slot.base;
@@ -354,8 +421,10 @@ namespace veritrie
          if (slot.ro_epoch > slot.flushed_epochs)
          {
             slot.flushed_epochs = slot.ro_epoch;
-            append_wal_frame(WalOp::FlushCheckpoint, ValueTag::Bytes, root_id, slot.flushed_epochs,
-                             {}, {});
+            const std::uint64_t seq = append_wal_frame(WalOp::FlushCheckpoint, ValueTag::Bytes,
+                                                       root_id, slot.flushed_epochs, {}, {});
+            if (out_wal_seq)
+               *out_wal_seq = std::max(*out_wal_seq, seq);
          }
          slot.ro_epoch = 0;
          return slot.base;
@@ -391,41 +460,51 @@ namespace veritrie
                            ValueTag                   tag)
    {
       _impl->check_root(root_id);
-      auto&            slot = _impl->roots[root_id];
-      std::unique_lock lk{slot.mtx};
-
-      _impl->append_wal_frame(WalOp::Upsert, tag, root_id, slot.rw_epoch, key, value);
-      std::vector<std::byte> kvec(key.begin(), key.end());
-      slot.rw[std::move(kvec)] = OverlayValue{
-          .tombstone = false,
-          .tag       = tag,
-          .value     = {value.begin(), value.end()},
-      };
-
-      if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
+      std::uint64_t seq = 0;
       {
-         slot.ro       = std::move(slot.rw);
-         slot.rw.clear();
-         slot.ro_epoch = slot.rw_epoch++;
+         auto&            slot = _impl->roots[root_id];
+         std::unique_lock lk{slot.mtx};
+
+         seq = _impl->append_wal_frame(WalOp::Upsert, tag, root_id, slot.rw_epoch, key, value);
+         std::vector<std::byte> kvec(key.begin(), key.end());
+         slot.rw[std::move(kvec)] = OverlayValue{
+             .tombstone = false,
+             .tag       = tag,
+             .value     = {value.begin(), value.end()},
+         };
+
+         if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
+         {
+            slot.ro       = std::move(slot.rw);
+            slot.rw.clear();
+            slot.ro_epoch = slot.rw_epoch++;
+         }
       }
+      if (_impl->cfg.sync_wal_on_write)
+         _impl->sync_to_seq(seq, false);
    }
 
    void DwalEngine::remove(std::uint16_t root_id, std::span<const std::byte> key)
    {
       _impl->check_root(root_id);
-      auto&            slot = _impl->roots[root_id];
-      std::unique_lock lk{slot.mtx};
-
-      _impl->append_wal_frame(WalOp::Remove, ValueTag::Bytes, root_id, slot.rw_epoch, key, {});
-      std::vector<std::byte> kvec(key.begin(), key.end());
-      slot.rw[std::move(kvec)] = OverlayValue{.tombstone = true};
-
-      if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
+      std::uint64_t seq = 0;
       {
-         slot.ro       = std::move(slot.rw);
-         slot.rw.clear();
-         slot.ro_epoch = slot.rw_epoch++;
+         auto&            slot = _impl->roots[root_id];
+         std::unique_lock lk{slot.mtx};
+
+         seq = _impl->append_wal_frame(WalOp::Remove, ValueTag::Bytes, root_id, slot.rw_epoch, key, {});
+         std::vector<std::byte> kvec(key.begin(), key.end());
+         slot.rw[std::move(kvec)] = OverlayValue{.tombstone = true};
+
+         if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
+         {
+            slot.ro       = std::move(slot.rw);
+            slot.rw.clear();
+            slot.ro_epoch = slot.rw_epoch++;
+         }
       }
+      if (_impl->cfg.sync_wal_on_write)
+         _impl->sync_to_seq(seq, false);
    }
 
    void DwalEngine::apply_batch(std::uint16_t                 root_id,
@@ -434,7 +513,7 @@ namespace veritrie
                                 bool                          urgent)
    {
       _impl->check_root(root_id);
-      const bool must_sync = sync || urgent;
+      const bool must_sync = sync || urgent || _impl->cfg.sync_wal_on_write;
       if (mutations.empty())
       {
          if (must_sync)
@@ -442,76 +521,93 @@ namespace veritrie
          return;
       }
 
-      auto&            slot = _impl->roots[root_id];
-      std::unique_lock lk{slot.mtx};
-
-      _impl->append_wal_batch(root_id, slot.rw_epoch, mutations, must_sync);
-      for (const auto& m : mutations)
+      std::uint64_t seq = 0;
       {
-         std::vector<std::byte> kvec(m.key.begin(), m.key.end());
-         if (m.is_remove)
+         auto&            slot = _impl->roots[root_id];
+         std::unique_lock lk{slot.mtx};
+
+         seq = _impl->append_wal_batch(root_id, slot.rw_epoch, mutations);
+         for (const auto& m : mutations)
          {
-            slot.rw[std::move(kvec)] = OverlayValue{.tombstone = true};
+            std::vector<std::byte> kvec(m.key.begin(), m.key.end());
+            if (m.is_remove)
+            {
+               slot.rw[std::move(kvec)] = OverlayValue{.tombstone = true};
+            }
+            else
+            {
+               slot.rw[std::move(kvec)] = OverlayValue{
+                   .tombstone = false,
+                   .tag       = m.tag,
+                   .value     = {m.value.begin(), m.value.end()},
+               };
+            }
          }
-         else
+
+         if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
          {
-            slot.rw[std::move(kvec)] = OverlayValue{
-                .tombstone = false,
-                .tag       = m.tag,
-                .value     = {m.value.begin(), m.value.end()},
-            };
+            slot.ro       = std::move(slot.rw);
+            slot.rw.clear();
+            slot.ro_epoch = slot.rw_epoch++;
          }
       }
-
-      if (slot.rw.size() >= _impl->cfg.swap_threshold_ops && slot.ro.empty())
-      {
-         slot.ro       = std::move(slot.rw);
-         slot.rw.clear();
-         slot.ro_epoch = slot.rw_epoch++;
-      }
+      if (must_sync)
+         _impl->sync_to_seq(seq, urgent);
    }
 
    void DwalEngine::sync_wal()
    {
-      std::lock_guard lk{_impl->wal_mtx};
-      if (_impl->wal_fd >= 0)
-         ::fdatasync(_impl->wal_fd);
+      _impl->sync_to_seq(_impl->written_seq.load(std::memory_order_acquire), true);
    }
 
    bool DwalEngine::swap_rw_to_ro(std::uint16_t root_id)
    {
       _impl->check_root(root_id);
-      auto&            slot = _impl->roots[root_id];
-      std::unique_lock lk{slot.mtx};
-      if (slot.rw.empty())
-         return false;
-      if (!slot.ro.empty())
+      std::uint64_t wal_seq = 0;
+      bool          swapped = false;
       {
-         _impl->drain_ro_locked(root_id, slot);
+         auto&            slot = _impl->roots[root_id];
+         std::unique_lock lk{slot.mtx};
+         if (slot.rw.empty())
+            return false;
+         if (!slot.ro.empty())
+         {
+            _impl->drain_ro_locked(root_id, slot, &wal_seq);
+         }
+         slot.ro       = std::move(slot.rw);
+         slot.rw.clear();
+         slot.ro_epoch = slot.rw_epoch++;
+         swapped       = true;
       }
-      slot.ro       = std::move(slot.rw);
-      slot.rw.clear();
-      slot.ro_epoch = slot.rw_epoch++;
-      return true;
+      if (wal_seq > 0 && _impl->cfg.sync_wal_on_write)
+         _impl->sync_to_seq(wal_seq, false);
+      return swapped;
    }
 
    ArtRoot DwalEngine::flush(std::uint16_t root_id, bool freeze_rw)
    {
       _impl->check_root(root_id);
-      auto&            slot = _impl->roots[root_id];
-      std::unique_lock lk{slot.mtx};
-
-      if (!slot.ro.empty())
-         _impl->drain_ro_locked(root_id, slot);
-
-      if (freeze_rw && !slot.rw.empty())
+      std::uint64_t wal_seq = 0;
+      ArtRoot       result;
       {
-         slot.ro       = std::move(slot.rw);
-         slot.rw.clear();
-         slot.ro_epoch = slot.rw_epoch++;
-         _impl->drain_ro_locked(root_id, slot);
+         auto&            slot = _impl->roots[root_id];
+         std::unique_lock lk{slot.mtx};
+
+         if (!slot.ro.empty())
+            _impl->drain_ro_locked(root_id, slot, &wal_seq);
+
+         if (freeze_rw && !slot.rw.empty())
+         {
+            slot.ro       = std::move(slot.rw);
+            slot.rw.clear();
+            slot.ro_epoch = slot.rw_epoch++;
+            _impl->drain_ro_locked(root_id, slot, &wal_seq);
+         }
+         result = slot.base;
       }
-      return slot.base;
+      if (wal_seq > 0 && _impl->cfg.sync_wal_on_write)
+         _impl->sync_to_seq(wal_seq, false);
+      return result;
    }
 
    void DwalEngine::flush_all()

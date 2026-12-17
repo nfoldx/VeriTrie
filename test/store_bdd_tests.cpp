@@ -3,11 +3,13 @@
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/store.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace veritrie;
@@ -478,6 +480,57 @@ SCENARIO("Store checkpoints accelerate tail recovery via veritrie.ckpt and auto-
             auto v  = ws->get(ws->get_top_root(), cspan("k/tail"));
             REQUIRE(v.has_value() && str(*v) == "post-ckpt-value");
          }
+      }
+   }
+}
+
+SCENARIO("Store skips duplicate set_top_root frames and finishes concurrent durable syncs safely")
+{
+   GIVEN("an initialized writable Store with SyncPolicy::Flush")
+   {
+      ScopedDir dir{"veritrie_store_noop_sync"};
+      Store     store{dir.path, StoreConfig{.segment_bytes = 64 * 1024, .sync = SyncPolicy::Flush},
+                  OpenMode::Create};
+      auto      ws = store.start_write_session();
+
+      ArtRoot root;
+      ws->upsert(root, cspan("alpha"), cspan("one"));
+      ws->set_top_root(root, /*urgent=*/true);
+      const auto bytes_after_first = std::filesystem::file_size(dir.path / "veritrie.log");
+
+      WHEN("set_top_root is called repeatedly with the identical ArtRoot and urgent barrier")
+      {
+         ws->set_top_root(root, /*urgent=*/false);
+         ws->set_top_root(root, /*urgent=*/true);
+         const auto bytes_after_noop = std::filesystem::file_size(dir.path / "veritrie.log");
+
+         THEN("no duplicate commit frames are appended to veritrie.log")
+         {
+            REQUIRE(bytes_after_noop == bytes_after_first);
+         }
+      }
+
+      WHEN("multiple threads invoke set_top_root with urgent durable barriers concurrently")
+      {
+         std::vector<std::thread> threads;
+         for (int t = 0; t < 4; ++t)
+         {
+            threads.emplace_back(
+                [&]()
+                {
+                   auto tws = store.start_write_session();
+                   for (int i = 0; i < 8; ++i)
+                   {
+                      auto cur = tws->get_top_root();
+                      tws->set_top_root(cur, /*urgent=*/true);
+                   }
+                });
+         }
+         for (auto& th : threads)
+            th.join();
+
+         auto v = ws->get(ws->get_top_root(), cspan("alpha"));
+         REQUIRE(v.has_value() && str(*v) == "one");
       }
    }
 }

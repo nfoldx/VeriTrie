@@ -7,6 +7,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -14,6 +16,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -1124,6 +1127,8 @@ namespace veritrie
          }
 
          log_seq                    = last_seq;
+         published_log_seq.store(last_seq, std::memory_order_relaxed);
+         synced_log_seq             = last_seq;
          next_persist_id            = max_pid + 1;
          last_checkpoint_offset     = start_off;
          last_checkpoint_end_offset = (start_off > kLogFileMagic.size() || parsed_frames == 1)
@@ -1260,7 +1265,13 @@ namespace veritrie
          return frame;
       }
 
-      void persist_roots_locked(ArtRoot new_top, ArtRoot new_local, bool urgent)
+      struct PersistResult
+      {
+         std::uint64_t seq       = 0;
+         bool          need_sync = false;
+      };
+
+      PersistResult persist_roots_locked(ArtRoot new_top, ArtRoot new_local, bool urgent)
       {
          if (is_read_only)
             throw std::runtime_error("Cannot modify ReadOnly VeriTrie store");
@@ -1283,17 +1294,14 @@ namespace veritrie
 
          const std::uint64_t top_pid   = pid_for_root(new_top);
          const std::uint64_t local_pid = pid_for_root(new_local);
-         const auto          frame     = encode_commit_frame(++log_seq, top_pid, local_pid, nodes);
+         const std::uint64_t seq       = ++log_seq;
+         const auto          frame     = encode_commit_frame(seq, top_pid, local_pid, nodes);
 
          if (::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
             throw std::runtime_error("lseek(veritrie.log) failed");
          write_all_fd(log_fd, frame.data(), frame.size());
          log_offset += frame.size();
-
-         const bool need_sync =
-             urgent || cfg.sync == SyncPolicy::Flush || cfg.sync == SyncPolicy::Full;
-         if (need_sync)
-            ::fdatasync(log_fd);
+         published_log_seq.store(seq, std::memory_order_release);
 
          for (const auto& [rkey, pid] : staged)
             runtime_to_persist[rkey] = pid;
@@ -1319,14 +1327,77 @@ namespace veritrie
          if (cfg.hot_cache_budget_bytes > 0)
             sal.demote_to_budget(cfg.hot_cache_budget_bytes);
 
+         bool need_sync = urgent || cfg.sync == SyncPolicy::Flush || cfg.sync == SyncPolicy::Full;
          if (cfg.auto_compact_bytes > 0 &&
              log_offset >= last_checkpoint_end_offset + cfg.auto_compact_bytes)
          {
             if (log_offset >= 4 * cfg.auto_compact_bytes)
+            {
                compact_locked();
+               need_sync = false;
+            }
             else
+            {
                checkpoint_locked();
+            }
          }
+
+         return PersistResult{.seq = published_log_seq.load(std::memory_order_acquire),
+                              .need_sync = need_sync};
+      }
+
+      void sync_log_to_seq(std::uint64_t target_seq, bool urgent)
+      {
+         if (target_seq == 0)
+            return;
+
+         std::unique_lock lk{log_sync_mtx};
+         if (log_fd < 0 || synced_log_seq >= target_seq)
+            return;
+
+         ++log_sync_waiters;
+         while (log_sync_in_flight && synced_log_seq < target_seq)
+            log_sync_cv.wait(lk);
+
+         if (log_fd < 0 || synced_log_seq >= target_seq)
+         {
+            --log_sync_waiters;
+            return;
+         }
+
+         log_sync_in_flight = true;
+         if (!urgent && log_sync_waiters > 10)
+         {
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            lk.lock();
+         }
+
+         const int           fd = log_fd;
+         const std::uint64_t flush_upto =
+             std::max(target_seq, published_log_seq.load(std::memory_order_acquire));
+         lk.unlock();
+
+         int sync_err = 0;
+         if (fd >= 0)
+         {
+            while (::fdatasync(fd) != 0)
+            {
+               if (errno == EINTR)
+                  continue;
+               sync_err = errno;
+               break;
+            }
+         }
+
+         lk.lock();
+         --log_sync_waiters;
+         log_sync_in_flight = false;
+         if (sync_err == 0)
+            synced_log_seq = std::max(synced_log_seq, flush_upto);
+         log_sync_cv.notify_all();
+         if (sync_err != 0)
+            throw std::runtime_error("fdatasync(veritrie.log) failed");
       }
 
       // Append a self-contained full-DAG frame to veritrie.log and update veritrie.ckpt so
@@ -1361,14 +1432,23 @@ namespace veritrie
          const std::size_t   ckpt_off  = log_offset;
          const std::uint64_t top_pid   = pid_for(top_root);
          const std::uint64_t local_pid = pid_for(local_root);
-         const auto          frame     = encode_commit_frame(++log_seq, top_pid, local_pid, nodes);
+         const std::uint64_t seq       = ++log_seq;
+         const auto          frame     = encode_commit_frame(seq, top_pid, local_pid, nodes);
 
          if (::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
             throw std::runtime_error("lseek(veritrie.log) failed during checkpoint");
          write_all_fd(log_fd, frame.data(), frame.size());
          log_offset += frame.size();
+         published_log_seq.store(seq, std::memory_order_release);
          if (cfg.sync != SyncPolicy::None)
+         {
+            std::unique_lock slk{log_sync_mtx};
+            log_sync_cv.wait(slk, [&]() { return !log_sync_in_flight; });
             ::fdatasync(log_fd);
+            synced_log_seq = std::max(synced_log_seq, seq);
+            slk.unlock();
+            log_sync_cv.notify_all();
+         }
 
          runtime_to_persist         = std::move(staged);
          last_checkpoint_offset     = ckpt_off;
@@ -1408,7 +1488,8 @@ namespace veritrie
 
          const std::uint64_t top_pid   = pid_for(top_root);
          const std::uint64_t local_pid = pid_for(local_root);
-         const auto          frame     = encode_commit_frame(++log_seq, top_pid, local_pid, nodes);
+         const std::uint64_t seq       = ++log_seq;
+         const auto          frame     = encode_commit_frame(seq, top_pid, local_pid, nodes);
 
          const int cfd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
          if (cfd < 0)
@@ -1439,9 +1520,17 @@ namespace veritrie
          if (nfd < 0)
             throw std::runtime_error("Failed to reopen compacted veritrie.log");
 
-         if (log_fd >= 0)
-            ::close(log_fd);
-         log_fd                     = nfd;
+         {
+            std::unique_lock slk{log_sync_mtx};
+            log_sync_cv.wait(slk, [&]() { return !log_sync_in_flight; });
+            if (log_fd >= 0)
+               ::close(log_fd);
+            log_fd = nfd;
+            published_log_seq.store(seq, std::memory_order_release);
+            synced_log_seq = std::max(synced_log_seq, seq);
+         }
+         log_sync_cv.notify_all();
+
          log_offset                 = kLogFileMagic.size() + frame.size();
          last_checkpoint_offset     = kLogFileMagic.size();
          last_checkpoint_end_offset = log_offset;
@@ -1474,6 +1563,12 @@ namespace veritrie
       ArtRoot                                        local_root;
       std::unordered_map<std::uint64_t, std::uint64_t> runtime_to_persist;
       mutable std::mutex                             state_mtx;
+      std::atomic<std::uint64_t>                     published_log_seq{0};
+      mutable std::mutex                             log_sync_mtx;
+      mutable std::condition_variable                log_sync_cv;
+      std::uint64_t                                  synced_log_seq             = 0;
+      bool                                           log_sync_in_flight         = false;
+      std::size_t                                    log_sync_waiters           = 0;
    };
 
    // =========================================================================
@@ -1912,10 +2007,30 @@ namespace veritrie
 
    void WriteSession::set_top_root(ArtRoot root, bool urgent)
    {
-      auto&           impl = as_store_impl(_impl);
-      std::lock_guard lk{impl.state_mtx};
-      ArtRoot         cur_local = impl.local_root;
-      impl.persist_roots_locked(std::move(root), std::move(cur_local), urgent);
+      auto&         impl       = as_store_impl(_impl);
+      std::uint64_t target_seq = 0;
+      bool          need_sync  = false;
+      {
+         std::lock_guard lk{impl.state_mtx};
+         if (impl.is_read_only)
+            throw std::runtime_error("Cannot modify ReadOnly VeriTrie store");
+
+         if (impl.log_seq > 0 && root.address() == impl.top_root.address())
+         {
+            target_seq = impl.published_log_seq.load(std::memory_order_acquire);
+            need_sync  = urgent || impl.cfg.sync == SyncPolicy::Flush ||
+                        impl.cfg.sync == SyncPolicy::Full;
+         }
+         else
+         {
+            ArtRoot cur_local = impl.local_root;
+            auto    res       = impl.persist_roots_locked(std::move(root), std::move(cur_local), urgent);
+            target_seq        = res.seq;
+            need_sync         = res.need_sync;
+         }
+      }
+      if (need_sync && target_seq > 0)
+         impl.sync_log_to_seq(target_seq, urgent);
    }
 
    ArtRoot WriteSession::get_local_root() const
@@ -1927,10 +2042,18 @@ namespace veritrie
 
    void WriteSession::set_local_root(ArtRoot root)
    {
-      auto&           impl = as_store_impl(_impl);
-      std::lock_guard lk{impl.state_mtx};
-      ArtRoot         cur_top = impl.top_root;
-      impl.persist_roots_locked(std::move(cur_top), std::move(root), false);
+      auto&         impl       = as_store_impl(_impl);
+      std::uint64_t target_seq = 0;
+      bool          need_sync  = false;
+      {
+         std::lock_guard lk{impl.state_mtx};
+         ArtRoot         cur_top = impl.top_root;
+         auto            res = impl.persist_roots_locked(std::move(cur_top), std::move(root), false);
+         target_seq          = res.seq;
+         need_sync           = res.need_sync;
+      }
+      if (need_sync && target_seq > 0)
+         impl.sync_log_to_seq(target_seq, false);
    }
 
    void WriteSession::upsert(ArtRoot& root, std::span<const char> key, std::span<const char> val)

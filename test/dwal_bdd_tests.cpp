@@ -4,9 +4,12 @@
 #include <veritrie/dwal.hpp>
 
 #include <array>
+#include <atomic>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 using namespace veritrie;
 
@@ -188,6 +191,68 @@ SCENARIO("DWAL apply_batch commits multi-key mutations in one WAL write and reco
       REQUIRE(r0.has_value() && sview(*r0) == "90");
       REQUIRE(r1.has_value() && sview(*r1) == "10");
       REQUIRE(!reopened.get(0, bspan("acct/obsolete")).has_value());
+   }
+}
+
+SCENARIO("DWAL 8-thread concurrent durable commits coalesce outside slot locks and recover cleanly")
+{
+   GIVEN("a DwalEngine with adaptive group commit enabled across 8 writer shards")
+   {
+      ScopedDir        dir{"dwal_concurrent_group_sync"};
+      SegmentAllocator sal{dir.path / "sal", SalConfig{.segment_bytes = 64 * 1024}};
+      CowArt           art{sal};
+
+      constexpr std::uint16_t kThreads    = 8;
+      constexpr int           kOpsPerThr  = 25;
+
+      {
+         DwalConfig cfg{};
+         cfg.adaptive_group_commit    = true;
+         cfg.coalesce_queue_threshold = 2;
+         cfg.max_coalesce_window_us   = 250;
+         DwalEngine dwal{dir.path / "wal", art, cfg};
+
+         std::vector<std::thread> writers;
+         for (std::uint16_t tid = 0; tid < kThreads; ++tid)
+         {
+            writers.emplace_back(
+                [&, tid]()
+                {
+                   for (int op = 0; op < kOpsPerThr; ++op)
+                   {
+                      std::string k = "t" + std::to_string(tid) + "/k" + std::to_string(op);
+                      std::string v = "v-" + std::to_string(tid * 100 + op);
+                      std::array<DwalMutation, 1> m{DwalMutation{
+                          .is_remove = false,
+                          .key       = bspan(k),
+                          .value     = bspan(v),
+                      }};
+                      const bool urgent = (op % 5 == 0);
+                      dwal.apply_batch(tid, m, /*sync=*/true, /*urgent=*/urgent);
+                   }
+                });
+         }
+         for (auto& w : writers)
+            w.join();
+      }
+
+      WHEN("a fresh DwalEngine reopens from dwal.log")
+      {
+         DwalEngine reopened{dir.path / "wal", art, DwalConfig{}};
+         THEN("all 8 shards recover every durably synced mutation")
+         {
+            for (std::uint16_t tid = 0; tid < kThreads; ++tid)
+            {
+               for (int op = 0; op < kOpsPerThr; ++op)
+               {
+                  std::string k   = "t" + std::to_string(tid) + "/k" + std::to_string(op);
+                  std::string exp = "v-" + std::to_string(tid * 100 + op);
+                  auto        got = reopened.get(tid, bspan(k));
+                  REQUIRE(got.has_value() && sview(*got) == exp);
+               }
+            }
+         }
+      }
    }
 }
 

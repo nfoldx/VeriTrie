@@ -14,8 +14,11 @@ namespace veritrie
 {
    struct DwalConfig
    {
-      std::size_t swap_threshold_ops = 100'000;  // Auto-freeze RW -> RO threshold per root
-      bool        sync_wal_on_write  = false;    // fdatasync each append when true
+      std::size_t   swap_threshold_ops       = 100'000;  // Auto-freeze RW -> RO threshold per root
+      bool          sync_wal_on_write        = false;    // fdatasync each append when true
+      bool          adaptive_group_commit    = true;     // Coalesce concurrent fdatasync callers at high queue depth
+      std::size_t   coalesce_queue_threshold = 10;       // Queue depth above which adaptive coalesce window applies
+      std::uint32_t max_coalesce_window_us   = 500;      // Bounded max coalesce dwell window (us)
    };
 
    struct DwalRootStats
