@@ -1,6 +1,6 @@
 #pragma once
 
-#include <veritrie/dwal_merkle.hpp>
+#include <veritrie/proof.hpp>
 
 #include <openssl/evp.h>
 

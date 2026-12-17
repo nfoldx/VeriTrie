@@ -1,4 +1,4 @@
-#include <veritrie/dwal_merkle.hpp>
+#include <veritrie/dwal.hpp>
 
 #include "detail/bytes.hpp"
 

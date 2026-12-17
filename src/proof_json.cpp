@@ -1,5 +1,5 @@
 #include <veritrie/detail/temp_dir.hpp>
-#include <veritrie/dwal_merkle.hpp>
+#include <veritrie/proof.hpp>
 
 #include <cctype>
 #include <cstdint>

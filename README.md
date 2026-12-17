@@ -4,7 +4,7 @@
 
 1. **SAL (`sal.hpp`)** — Segment allocator over demand-paged `mmap` hot segments with 4M-slot recycled object IDs, explicit slot generation counters, and bounded-memory 2-generation × 16-stripe epoch reclamation (`HotReadGuard`).
 2. **COW-ART (`cow_art.hpp`)** — Adaptive Radix Tree with path-compressed inner nodes, packed `BTreeLeaf` buckets, multi-slot `ValueTag::Subtree` references, `O(log N)` structural `splice_range` / `remove_range` / `is_equal_range`, and ordered cursor ops (`lower_bound`, `less_than`, `max_with_prefix`).
-3. **DWAL + Merkleizer (`dwal_merkle.hpp`, `merkle_verify.cpp`, `proof_json.cpp`)** — Buffered RW/RO overlay with IEEE-CRC32 WAL group commit, online/offline SHA-256 Merkle proofs (`veritrie.state_proof.v1`, domain tags `0x01`/`0x02`/`0x03`), and thread-local OpenSSL `EVP_MD_CTX` hashing.
+3. **DWAL + Merkleizer (`dwal.hpp`, `proof.hpp`, `merkle_verify.cpp`, `proof_json.cpp`)** — Buffered RW/RO overlay with IEEE-CRC32 WAL group commit, online/offline SHA-256 Merkle proofs (`veritrie.state_proof.v1`, domain tags `0x01`/`0x02`/`0x03`), and thread-local OpenSSL `EVP_MD_CTX` hashing.
 4. **Store + Modes + Realtime (`store.hpp`, `node_mode.hpp`, `realtime_bus.hpp`)** — Persistent `veritrie.log` DAG checkpointing, torn-tail recovery, `compact()`, isolated `Delta` transaction overlays with byte quotas and `Mark` save/restore, `Standalone`/`Anchor`/`Bft` node runtimes, and atomic reactive subscription fan-out.
 
 VeriTrie is deliberately **hermetic**: zero `#include <psibase/...>`, zero `#include <psio/...>`, and zero chain-domain logic reside in `libraries/veritrie`.

@@ -46,9 +46,13 @@ add_executable(veritrie-art-tests test/cow_art_bdd_tests.cpp)
 target_link_libraries(veritrie-art-tests PUBLIC veritrie)
 veritrie_register_test(veritrie-art-tests)
 
-add_executable(veritrie-dwal-tests test/dwal_merkle_bdd_tests.cpp)
+add_executable(veritrie-dwal-tests test/dwal_bdd_tests.cpp)
 target_link_libraries(veritrie-dwal-tests PUBLIC veritrie)
 veritrie_register_test(veritrie-dwal-tests)
+
+add_executable(veritrie-proof-tests test/proof_bdd_tests.cpp)
+target_link_libraries(veritrie-proof-tests PUBLIC veritrie)
+veritrie_register_test(veritrie-proof-tests)
 
 add_executable(veritrie-tx-tests test/tx_session_bdd_tests.cpp)
 target_link_libraries(veritrie-tx-tests PUBLIC veritrie)

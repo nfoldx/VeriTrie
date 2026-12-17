@@ -1,6 +1,7 @@
 #pragma once
 
-#include <veritrie/dwal_merkle.hpp>
+#include <veritrie/dwal.hpp>
+#include <veritrie/proof.hpp>
 
 #include <cstdint>
 #include <filesystem>

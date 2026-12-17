@@ -1,4 +1,4 @@
-#include <veritrie/dwal_merkle.hpp>
+#include <veritrie/proof.hpp>
 
 #include "detail/art_codec.hpp"
 #include "detail/bytes.hpp"
