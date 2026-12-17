@@ -6,6 +6,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cerrno>
@@ -26,69 +28,34 @@ namespace veritrie
          return (n + alignment - 1) & ~(alignment - 1);
       }
 
-      // Raw Linux io_uring async file reader with transparent POSIX pread fallback
-      // when container seccomp policies restrict __NR_io_uring_setup.
+      // Raw Linux io_uring async file reader sharded across 16 striped ring lanes so
+      // concurrent cold segment reads never queue behind a single global submission mutex,
+      // with transparent lock-free POSIX pread fallback under contention or seccomp blocks.
       class AsyncColdReader
       {
         public:
-         AsyncColdReader(int cold_fd, bool enable_uring) : _cold_fd(cold_fd)
+         static constexpr std::size_t kColdRingLanes = 16;
+
+         AsyncColdReader(int cold_fd, bool enable_uring)
+             : _cold_fd(cold_fd), _enable_uring(enable_uring)
          {
-            if (!enable_uring || _cold_fd < 0)
+            if (!_enable_uring || _cold_fd < 0)
                return;
 
-            std::memset(&_params, 0, sizeof(_params));
-            int fd = static_cast<int>(::syscall(__NR_io_uring_setup, 8u, &_params));
-            if (fd < 0)
-               return;
-
-            _ring_fd    = fd;
-            _sq_ring_sz = _params.sq_off.array + _params.sq_entries * sizeof(std::uint32_t);
-            _cq_ring_sz = _params.cq_off.cqes + _params.cq_entries * sizeof(io_uring_cqe);
-            if (_params.features & IORING_FEAT_SINGLE_MMAP)
-            {
-               _sq_ring_sz = std::max(_sq_ring_sz, _cq_ring_sz);
-               _cq_ring_sz = _sq_ring_sz;
-            }
-
-            _sq_ptr = ::mmap(nullptr, _sq_ring_sz, PROT_READ | PROT_WRITE,
-                             MAP_SHARED | MAP_POPULATE, _ring_fd, IORING_OFF_SQ_RING);
-            if (_sq_ptr == MAP_FAILED)
-            {
-               _sq_ptr = nullptr;
-               teardown();
-               return;
-            }
-
-            if (_params.features & IORING_FEAT_SINGLE_MMAP)
-            {
-               _cq_ptr = _sq_ptr;
-            }
-            else
-            {
-               _cq_ptr = ::mmap(nullptr, _cq_ring_sz, PROT_READ | PROT_WRITE,
-                                MAP_SHARED | MAP_POPULATE, _ring_fd, IORING_OFF_CQ_RING);
-               if (_cq_ptr == MAP_FAILED)
-               {
-                  _cq_ptr = nullptr;
-                  teardown();
-                  return;
-               }
-            }
-
-            _sqes_sz = _params.sq_entries * sizeof(io_uring_sqe);
-            _sqes    = static_cast<io_uring_sqe*>(::mmap(nullptr, _sqes_sz, PROT_READ | PROT_WRITE,
-                                                         MAP_SHARED | MAP_POPULATE, _ring_fd,
-                                                         IORING_OFF_SQES));
-            if (_sqes == MAP_FAILED)
-            {
-               _sqes = nullptr;
-               teardown();
-               return;
-            }
-            _active = true;
+            // Eagerly initialize lane 0 so active() accurately reflects io_uring availability.
+            std::lock_guard lk{_lanes[0].mtx};
+            _lanes[0].init_locked();
+            _active = _lanes[0].active;
          }
 
-         ~AsyncColdReader() { teardown(); }
+         ~AsyncColdReader()
+         {
+            for (auto& lane : _lanes)
+            {
+               std::lock_guard lk{lane.mtx};
+               lane.teardown();
+            }
+         }
 
          bool active() const noexcept { return _active; }
 
@@ -97,75 +64,50 @@ namespace veritrie
                          std::size_t           len,
                          const FiberYieldHook& yield_hook)
          {
-            if (_active)
+            bool yielded         = false;
+            auto fire_yield_once = [&]()
             {
-               std::lock_guard lk{_ring_mutex};
-               auto*           sq_Base = static_cast<std::uint8_t*>(_sq_ptr);
-               auto* sq_tail = reinterpret_cast<std::uint32_t*>(sq_Base + _params.sq_off.tail);
-               auto* sq_mask = reinterpret_cast<std::uint32_t*>(sq_Base + _params.sq_off.ring_mask);
-               auto* sq_array = reinterpret_cast<std::uint32_t*>(sq_Base + _params.sq_off.array);
-
-               auto* cq_base = static_cast<std::uint8_t*>(_cq_ptr);
-               auto* cq_head = reinterpret_cast<std::uint32_t*>(cq_base + _params.cq_off.head);
-               auto* cq_tail = reinterpret_cast<std::uint32_t*>(cq_base + _params.cq_off.tail);
-               auto* cq_mask = reinterpret_cast<std::uint32_t*>(cq_base + _params.cq_off.ring_mask);
-               auto* cqes    = reinterpret_cast<io_uring_cqe*>(cq_base + _params.cq_off.cqes);
-
-               std::uint32_t tail  = *sq_tail;
-               std::uint32_t index = tail & *sq_mask;
-               io_uring_sqe& sqe   = _sqes[index];
-               std::memset(&sqe, 0, sizeof(sqe));
-               sqe.opcode    = IORING_OP_READ;
-               sqe.fd        = _cold_fd;
-               sqe.off       = file_offset;
-               sqe.addr      = reinterpret_cast<std::uint64_t>(dst);
-               sqe.len       = static_cast<std::uint32_t>(len);
-               sqe.user_data = ++_req_id;
-
-               sq_array[index] = index;
-               std::atomic_ref<std::uint32_t>(*sq_tail).store(tail + 1, std::memory_order_release);
-
-               // Submit SQE asynchronously without blocking, yield fiber, then harvest CQE
-               long submitted = ::syscall(__NR_io_uring_enter, _ring_fd, 1u, 0u, 0u, nullptr, 0);
-               if (submitted >= 0)
+               if (!yielded && yield_hook)
                {
-                  if (yield_hook)
-                     yield_hook();
+                  yielded = true;
+                  yield_hook();
+               }
+            };
 
-                  while (std::atomic_ref<std::uint32_t>(*cq_head).load(std::memory_order_acquire) ==
-                         std::atomic_ref<std::uint32_t>(*cq_tail).load(std::memory_order_acquire))
-                  {
-                     long rc = ::syscall(__NR_io_uring_enter, _ring_fd, 0u, 1u,
-                                         IORING_ENTER_GETEVENTS, nullptr, 0);
-                     if (rc < 0 && errno != EINTR)
-                        break;
-                  }
+            if (_active && _enable_uring)
+            {
+               static std::atomic<std::size_t> next_home_lane{0};
+               thread_local const std::size_t  home_lane =
+                   next_home_lane.fetch_add(1, std::memory_order_relaxed) % kColdRingLanes;
 
-                  std::uint32_t head =
-                      std::atomic_ref<std::uint32_t>(*cq_head).load(std::memory_order_relaxed);
-                  if (head !=
-                      std::atomic_ref<std::uint32_t>(*cq_tail).load(std::memory_order_acquire))
-                  {
-                     const io_uring_cqe& cqe = cqes[head & *cq_mask];
-                     std::int32_t        res = cqe.res;
-                     std::atomic_ref<std::uint32_t>(*cq_head).store(head + 1,
-                                                                    std::memory_order_release);
-                     if (res == static_cast<std::int32_t>(len))
-                        return;
-                  }
+               for (std::size_t step = 0; step < kColdRingLanes; ++step)
+               {
+                  auto&            lane = _lanes[(home_lane + step) % kColdRingLanes];
+                  std::unique_lock lk{lane.mtx, std::try_to_lock};
+                  if (!lk.owns_lock())
+                     continue;
+
+                  if (!lane.init_attempted)
+                     lane.init_locked();
+                  if (!lane.active)
+                     break;
+
+                  if (read_with_lane_locked(lane, file_offset, dst, len, fire_yield_once))
+                     return;
+                  break;
                }
             }
-            else if (yield_hook)
-            {
-               yield_hook();
-            }
 
-            // Fallback / short-read completion via pread
+            fire_yield_once();
+
+            // Fallback / contention / short-read completion via lock-free pread
             std::size_t done = 0;
             while (done < len)
             {
                ssize_t r = ::pread(_cold_fd, dst + done, len - done,
                                    static_cast<off_t>(file_offset + done));
+               if (r < 0 && errno == EINTR)
+                  continue;
                if (r <= 0)
                   throw std::runtime_error("SAL cold segment pread failed");
                done += static_cast<std::size_t>(r);
@@ -173,35 +115,163 @@ namespace veritrie
          }
 
         private:
-         void teardown() noexcept
+         struct alignas(64) ColdRingLane
          {
-            if (_sqes && _sqes != MAP_FAILED)
-               ::munmap(_sqes, _sqes_sz);
-            if (_cq_ptr && _cq_ptr != MAP_FAILED && _cq_ptr != _sq_ptr)
-               ::munmap(_cq_ptr, _cq_ring_sz);
-            if (_sq_ptr && _sq_ptr != MAP_FAILED)
-               ::munmap(_sq_ptr, _sq_ring_sz);
-            if (_ring_fd >= 0)
-               ::close(_ring_fd);
-            _sqes    = nullptr;
-            _cq_ptr  = nullptr;
-            _sq_ptr  = nullptr;
-            _ring_fd = -1;
-            _active  = false;
+            std::mutex      mtx;
+            int             ring_fd        = -1;
+            bool            init_attempted = false;
+            bool            active         = false;
+            io_uring_params params         = {};
+            void*           sq_ptr         = nullptr;
+            void*           cq_ptr         = nullptr;
+            io_uring_sqe*   sqes           = nullptr;
+            std::size_t     sq_ring_sz     = 0;
+            std::size_t     cq_ring_sz     = 0;
+            std::size_t     sqes_sz        = 0;
+            std::uint64_t   req_id         = 0;
+
+            void init_locked() noexcept
+            {
+               if (init_attempted)
+                  return;
+               init_attempted = true;
+
+               std::memset(&params, 0, sizeof(params));
+               const int fd = static_cast<int>(::syscall(__NR_io_uring_setup, 8u, &params));
+               if (fd < 0)
+                  return;
+
+               ring_fd    = fd;
+               sq_ring_sz = params.sq_off.array + params.sq_entries * sizeof(std::uint32_t);
+               cq_ring_sz = params.cq_off.cqes + params.cq_entries * sizeof(io_uring_cqe);
+               if (params.features & IORING_FEAT_SINGLE_MMAP)
+               {
+                  sq_ring_sz = std::max(sq_ring_sz, cq_ring_sz);
+                  cq_ring_sz = sq_ring_sz;
+               }
+
+               sq_ptr = ::mmap(nullptr, sq_ring_sz, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+               if (sq_ptr == MAP_FAILED)
+               {
+                  sq_ptr = nullptr;
+                  teardown();
+                  return;
+               }
+
+               if (params.features & IORING_FEAT_SINGLE_MMAP)
+               {
+                  cq_ptr = sq_ptr;
+               }
+               else
+               {
+                  cq_ptr = ::mmap(nullptr, cq_ring_sz, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+                  if (cq_ptr == MAP_FAILED)
+                  {
+                     cq_ptr = nullptr;
+                     teardown();
+                     return;
+                  }
+               }
+
+               sqes_sz = params.sq_entries * sizeof(io_uring_sqe);
+               sqes    = static_cast<io_uring_sqe*>(::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE,
+                                                           MAP_SHARED | MAP_POPULATE, ring_fd,
+                                                           IORING_OFF_SQES));
+               if (sqes == MAP_FAILED)
+               {
+                  sqes = nullptr;
+                  teardown();
+                  return;
+               }
+               active = true;
+            }
+
+            void teardown() noexcept
+            {
+               if (sqes && sqes != MAP_FAILED)
+                  ::munmap(sqes, sqes_sz);
+               if (cq_ptr && cq_ptr != MAP_FAILED && cq_ptr != sq_ptr)
+                  ::munmap(cq_ptr, cq_ring_sz);
+               if (sq_ptr && sq_ptr != MAP_FAILED)
+                  ::munmap(sq_ptr, sq_ring_sz);
+               if (ring_fd >= 0)
+                  ::close(ring_fd);
+               sqes       = nullptr;
+               cq_ptr     = nullptr;
+               sq_ptr     = nullptr;
+               ring_fd    = -1;
+               sq_ring_sz = 0;
+               cq_ring_sz = 0;
+               sqes_sz    = 0;
+               active     = false;
+            }
+         };
+
+         template <typename YieldFn>
+         bool read_with_lane_locked(ColdRingLane& lane,
+                                    std::uint64_t file_offset,
+                                    std::byte*    dst,
+                                    std::size_t   len,
+                                    YieldFn&&     fire_yield_once)
+         {
+            auto* sq_base  = static_cast<std::uint8_t*>(lane.sq_ptr);
+            auto* sq_tail  = reinterpret_cast<std::uint32_t*>(sq_base + lane.params.sq_off.tail);
+            auto* sq_mask  = reinterpret_cast<std::uint32_t*>(sq_base + lane.params.sq_off.ring_mask);
+            auto* sq_array = reinterpret_cast<std::uint32_t*>(sq_base + lane.params.sq_off.array);
+
+            auto* cq_base = static_cast<std::uint8_t*>(lane.cq_ptr);
+            auto* cq_head = reinterpret_cast<std::uint32_t*>(cq_base + lane.params.cq_off.head);
+            auto* cq_tail = reinterpret_cast<std::uint32_t*>(cq_base + lane.params.cq_off.tail);
+            auto* cq_mask = reinterpret_cast<std::uint32_t*>(cq_base + lane.params.cq_off.ring_mask);
+            auto* cqes    = reinterpret_cast<io_uring_cqe*>(cq_base + lane.params.cq_off.cqes);
+
+            const std::uint32_t tail  = *sq_tail;
+            const std::uint32_t index = tail & *sq_mask;
+            io_uring_sqe&       sqe   = lane.sqes[index];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode    = IORING_OP_READ;
+            sqe.fd        = _cold_fd;
+            sqe.off       = file_offset;
+            sqe.addr      = reinterpret_cast<std::uint64_t>(dst);
+            sqe.len       = static_cast<std::uint32_t>(len);
+            sqe.user_data = ++lane.req_id;
+
+            sq_array[index] = index;
+            std::atomic_ref<std::uint32_t>(*sq_tail).store(tail + 1, std::memory_order_release);
+
+            const long submitted =
+                ::syscall(__NR_io_uring_enter, lane.ring_fd, 1u, 0u, 0u, nullptr, 0);
+            if (submitted < 0)
+               return false;
+
+            fire_yield_once();
+
+            while (std::atomic_ref<std::uint32_t>(*cq_head).load(std::memory_order_acquire) ==
+                   std::atomic_ref<std::uint32_t>(*cq_tail).load(std::memory_order_acquire))
+            {
+               const long rc = ::syscall(__NR_io_uring_enter, lane.ring_fd, 0u, 1u,
+                                         IORING_ENTER_GETEVENTS, nullptr, 0);
+               if (rc < 0 && errno != EINTR)
+                  break;
+            }
+
+            const std::uint32_t head =
+                std::atomic_ref<std::uint32_t>(*cq_head).load(std::memory_order_relaxed);
+            if (head == std::atomic_ref<std::uint32_t>(*cq_tail).load(std::memory_order_acquire))
+               return false;
+
+            const io_uring_cqe& cqe = cqes[head & *cq_mask];
+            const std::int32_t  res = cqe.res;
+            std::atomic_ref<std::uint32_t>(*cq_head).store(head + 1, std::memory_order_release);
+            return res == static_cast<std::int32_t>(len);
          }
 
-         int             _cold_fd    = -1;
-         int             _ring_fd    = -1;
-         bool            _active     = false;
-         io_uring_params _params     = {};
-         void*           _sq_ptr     = nullptr;
-         void*           _cq_ptr     = nullptr;
-         io_uring_sqe*   _sqes       = nullptr;
-         std::size_t     _sq_ring_sz = 0;
-         std::size_t     _cq_ring_sz = 0;
-         std::size_t     _sqes_sz    = 0;
-         std::uint64_t   _req_id     = 0;
-         std::mutex      _ring_mutex;
+         int                                         _cold_fd      = -1;
+         bool                                        _enable_uring = false;
+         bool                                        _active       = false;
+         std::array<ColdRingLane, kColdRingLanes>    _lanes{};
       };
 
       struct HotBufferDeleter

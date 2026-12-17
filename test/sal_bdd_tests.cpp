@@ -3,6 +3,7 @@
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/sal.hpp>
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -237,6 +238,71 @@ SCENARIO("SAL bitmap tracks sibling-group slot reuse under churn and enforces ho
                return str_of(sp);
             });
             REQUIRE(got == std::string(320, 'b'));
+         }
+      }
+   }
+}
+
+SCENARIO("SAL striped cold reader serves concurrent 8-thread cold reads without corruption")
+{
+   GIVEN("multiple sealed segments demoted to cold storage across 8KB segments")
+   {
+      ScopedDir        dir{"sal_concurrent_cold"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes      = 8 * 1024,
+                                               .mfu_difficulty     = 10'000,
+                                               .enable_io_uring    = true}};
+
+      std::vector<PtrAddress>  addrs;
+      std::vector<std::string> expected;
+      for (int i = 0; i < 120; ++i)
+      {
+         std::string payload(500, static_cast<char>('A' + (i % 26)));
+         payload.replace(0, 6, "obj-" + std::to_string(10 + (i % 90)));
+         addrs.push_back(sal.allocate(bytes_of(payload), ObjectKind::BTreeLeaf));
+         expected.push_back(std::move(payload));
+      }
+
+      const std::size_t demoted = sal.demote_sealed_hot_segments();
+      REQUIRE(demoted >= 4);
+
+      std::atomic<std::size_t> yield_calls{0};
+      sal.set_fiber_yield_hook([&] { yield_calls.fetch_add(1, std::memory_order_relaxed); });
+
+      WHEN("8 reader threads concurrently read demoted cold objects via striped io_uring lanes")
+      {
+         std::vector<std::thread> threads;
+         std::atomic<std::size_t> mismatches{0};
+         std::atomic<std::size_t> total_reads{0};
+         constexpr int            kThreads   = 8;
+         constexpr int            kIters     = 64;
+
+         const std::size_t cold_count = addrs.size() - 16;  // strictly inside demoted sealed segments
+         for (int tid = 0; tid < kThreads; ++tid)
+         {
+            threads.emplace_back(
+                [&, tid]()
+                {
+                   for (int it = 0; it < kIters; ++it)
+                   {
+                      const std::size_t idx = (static_cast<std::size_t>(tid) * 13 + it) % cold_count;
+                      auto got = sal.read(addrs[idx], [](ObjectKind, std::span<const std::byte> sp) {
+                         return std::string(str_of(sp));
+                      });
+                      if (got != expected[idx])
+                         mismatches.fetch_add(1, std::memory_order_relaxed);
+                      total_reads.fetch_add(1, std::memory_order_relaxed);
+                   }
+                });
+         }
+         for (auto& t : threads)
+            t.join();
+
+         THEN("every concurrent cold read matches its payload and fires yield hook cleanly")
+         {
+            REQUIRE(mismatches.load() == 0);
+            REQUIRE(total_reads.load() == static_cast<std::size_t>(kThreads * kIters));
+            REQUIRE(yield_calls.load() >= total_reads.load());
+            REQUIRE(sal.stats().cold_reads >= total_reads.load());
          }
       }
    }
