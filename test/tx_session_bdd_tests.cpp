@@ -467,6 +467,52 @@ SCENARIO("execute_parallel_batch converges deterministically under 100% hot-key 
    }
 }
 
+SCENARIO("Aborted TxSessions automatically drain deferred SAL garbage without manual cleanup")
+{
+   GIVEN("a populated CowArt root and 256 speculative TxSessions that each write 16 keys and abort")
+   {
+      ScopedDir        dir{"tx_abort_sal_reclaim"};
+      SegmentAllocator sal{dir.path, SalConfig{.segment_bytes = 256 * 1024}};
+      CowArt           art{sal};
+
+      ArtRoot base_root;
+      for (int i = 0; i < 64; ++i)
+      {
+         base_root = art.upsert(base_root, bspan("base/" + std::to_string(i)),
+                                bspan("value-" + std::to_string(i)));
+      }
+      while (art.drain_garbage(4096) > 0)
+      {
+      }
+      const auto baseline_live = sal.stats().live_objects;
+
+      WHEN("256 TxSessions mutate 16 keys and destroy without calling commit()")
+      {
+         for (int s = 0; s < 256; ++s)
+         {
+            TxSession tx{art, base_root};
+            tx.push_frame();
+            for (int k = 0; k < 16; ++k)
+            {
+               tx.upsert(bspan("spec/" + std::to_string(s) + "/" + std::to_string(k)),
+                         bspan("payload-" + std::to_string(k)));
+            }
+            tx.abort_frame();
+            for (int k = 0; k < 16; ++k)
+            {
+               tx.upsert(bspan("root_spec/" + std::to_string(s) + "/" + std::to_string(k)),
+                         bspan("payload-" + std::to_string(k)));
+            }
+         }
+
+         THEN("SAL live object count returns to baseline without external drain_garbage calls")
+         {
+            REQUIRE(sal.stats().live_objects == baseline_live);
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie Transactional Subtrees + Commutative 3-Way Merge BDD Suite");

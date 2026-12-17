@@ -341,12 +341,15 @@ namespace veritrie
          std::map<std::vector<std::byte>, ArtRoot, ByteLess> open_subtrees       = {};
          std::set<std::vector<std::byte>, ByteLess>          dirty_subtrees      = {};
          std::size_t                                         changeset_watermark = 0;
+         bool                                                frame_dirty         = false;
       };
 
       CowArt&            art;
       ArtRoot            initial_base;
       std::vector<Frame> frames;
       ChangeSet          changes;
+      bool               dirty     = false;
+      bool               committed = false;
 
       Impl(CowArt& a, ArtRoot base) : art(a), initial_base(base)
       {
@@ -396,6 +399,8 @@ namespace veritrie
       auto& sub = _session->_impl->ensure_subtree(_subtree_key);
       sub       = _session->_impl->art.upsert(sub, key, value);
       f.dirty_subtrees.insert(_subtree_key);
+      f.frame_dirty         = true;
+      _session->_impl->dirty = true;
       _session->_impl->changes.on_write(encode_subtree_key(_subtree_key, key));
    }
 
@@ -406,6 +411,8 @@ namespace veritrie
       auto [next_sub, erased] = _session->_impl->art.remove(sub, key);
       sub                     = std::move(next_sub);
       f.dirty_subtrees.insert(_subtree_key);
+      f.frame_dirty           = true;
+      _session->_impl->dirty   = true;
       _session->_impl->changes.on_write(encode_subtree_key(_subtree_key, key));
       return erased;
    }
@@ -462,7 +469,16 @@ namespace veritrie
    {
    }
 
-   TxSession::~TxSession() = default;
+   TxSession::~TxSession()
+   {
+      if (!_impl)
+         return;
+      CowArt*    art          = &_impl->art;
+      const bool should_drain = _impl->dirty && !_impl->committed;
+      _impl.reset();
+      if (should_drain)
+         art->drain_garbage(4096);
+   }
 
    std::optional<std::vector<std::byte>> TxSession::get(std::span<const std::byte> key)
    {
@@ -478,6 +494,8 @@ namespace veritrie
    {
       auto& f    = _impl->cur();
       f.top_root = _impl->art.upsert(f.top_root, key, value, ValueTag::Bytes);
+      f.frame_dirty = true;
+      _impl->dirty  = true;
       _impl->changes.on_write(encode_top_key(key));
    }
 
@@ -486,6 +504,8 @@ namespace veritrie
       auto& f                   = _impl->cur();
       auto [next_root, removed] = _impl->art.remove(f.top_root, key);
       f.top_root                = std::move(next_root);
+      f.frame_dirty             = true;
+      _impl->dirty              = true;
       _impl->changes.on_write(encode_top_key(key));
       return removed;
    }
@@ -569,6 +589,7 @@ namespace veritrie
       Impl::Frame copy         = _impl->cur();
       copy.dirty_subtrees.clear();
       copy.changeset_watermark = _impl->changes.size();
+      copy.frame_dirty         = false;
       _impl->frames.push_back(std::move(copy));
    }
 
@@ -584,6 +605,8 @@ namespace veritrie
       parent.top_root      = std::move(child.top_root);
       parent.open_subtrees = std::move(child.open_subtrees);
       parent.dirty_subtrees.insert(child.dirty_subtrees.begin(), child.dirty_subtrees.end());
+      if (child.frame_dirty)
+         parent.frame_dirty = true;
    }
 
    void TxSession::abort_frame()
@@ -591,9 +614,12 @@ namespace veritrie
       if (_impl->frames.size() <= 1)
          throw std::logic_error("Cannot abort_frame() at root transaction depth");
 
+      const bool        was_dirty = _impl->frames.back().frame_dirty;
       const std::size_t watermark = _impl->frames.back().changeset_watermark;
       _impl->frames.pop_back();
       _impl->changes.truncate(watermark);
+      if (was_dirty)
+         _impl->art.drain_garbage(256);
    }
 
    CommittedTx TxSession::commit()
@@ -613,6 +639,7 @@ namespace veritrie
       }
       root_frame.dirty_subtrees.clear();
       _impl->changes.normalize();
+      _impl->committed = true;
 
       return CommittedTx{
           .base_root = _impl->initial_base,
@@ -822,6 +849,7 @@ namespace veritrie
          std::vector<AccessRange> wave_writes;
          std::size_t              retired      = 0;
          bool                     hit_conflict = false;
+         bool                     wave_aborted = false;
 
          for (std::size_t k = 0; k < wave_len; ++k)
          {
@@ -846,6 +874,7 @@ namespace veritrie
 
             if (!out.want_commit)
             {
+               wave_aborted = true;
                ++stats.aborted_txs;
                continue;
             }
@@ -868,6 +897,11 @@ namespace veritrie
             }
             combined_changes.append_all(out.committed.changes);
          }
+
+         const bool need_drain = hit_conflict || wave_aborted;
+         outcomes.clear();
+         if (need_drain)
+            art.drain_garbage(1024);
 
          cursor += retired;
          if (!hit_conflict)
