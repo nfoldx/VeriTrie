@@ -144,7 +144,7 @@ namespace veritrie
       std::string   header_signature;
    };
 
-   inline constexpr std::string_view kAnchoredProofVersion = "muabase.dwal_merkle.v1";
+   inline constexpr std::string_view kAnchoredProofVersion = "veritrie.state_proof.v1";
 
    struct AnchoredMerkleProof
    {

@@ -49,7 +49,7 @@ SCENARIO("Standalone mode commits persist across ungraceful restart via DWAL rep
    }
 }
 
-SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable dwal_merkle proofs")
+SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_proof.v1 proofs")
 {
    GIVEN("a ModeRuntime in Anchor mode with anchor_interval_commits = 3")
    {
@@ -81,7 +81,7 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable dwal_merk
             REQUIRE(verify_anchored_proof(bundle));
 
             const std::string json = anchored_proof_to_json(bundle);
-            REQUIRE(json.find("\"version\":\"muabase.dwal_merkle.v1\"") != std::string::npos);
+            REQUIRE(json.find("\"version\":\"veritrie.state_proof.v1\"") != std::string::npos);
 
             ModeRuntime reopened{dir.path, NodeModeConfig{
                                                .mode                    = NodeExecutionMode::Anchor,

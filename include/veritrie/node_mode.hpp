@@ -63,7 +63,7 @@ namespace veritrie
 
       std::optional<std::vector<std::byte>> get(std::span<const std::byte> key) const;
 
-      // Generates an offline-verifiable muabase.dwal_merkle.v1 inclusion/non-inclusion proof.
+      // Generates an offline-verifiable veritrie.state_proof.v1 inclusion/non-inclusion proof.
       AnchoredMerkleProof prove_key(std::span<const std::byte> key);
 
       void flush_and_sync();

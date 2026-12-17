@@ -404,9 +404,9 @@ SCENARIO("EphemeralProofBuilder emits verified inclusion/non-inclusion proofs an
             REQUIRE(verify_anchored_proof(*parsed_abs));
 
             // Incomplete / malformed payloads must be rejected
-            REQUIRE(!anchored_proof_from_json("{\"version\":\"muabase.dwal_merkle.v1\"}").has_value());
-            REQUIRE(!anchored_proof_from_json("{\"version\":\"muabase.dwal_merkle.v99\",\"anchor\":{},\"proof\":{}}").has_value());
-            REQUIRE(!anchored_proof_from_json("{\"version\":\"muabase.dwal_merkle.v1\",\"anchor\":{\"blockNum\":0042,\"stateRoot\":\"" +
+            REQUIRE(!anchored_proof_from_json("{\"version\":\"veritrie.state_proof.v1\"}").has_value());
+            REQUIRE(!anchored_proof_from_json("{\"version\":\"veritrie.state_proof.v99\",\"anchor\":{},\"proof\":{}}").has_value());
+            REQUIRE(!anchored_proof_from_json("{\"version\":\"veritrie.state_proof.v1\",\"anchor\":{\"blockNum\":0042,\"stateRoot\":\"" +
                                               std::string(64, 'a') + "\"},\"proof\":{\"isInclusion\":false}}")
                          .has_value());
          }
