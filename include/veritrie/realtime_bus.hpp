@@ -18,9 +18,11 @@ namespace veritrie
    {
       std::string                   service;
       std::string                   table;
-      std::vector<std::byte>        key_prefix    = {};
-      std::optional<std::uint64_t>  last_event_id = std::nullopt;
-      bool                          include_proof = false;
+      std::vector<std::byte>        key_prefix        = {};
+      std::optional<std::uint64_t>  last_event_id     = std::nullopt;
+      bool                          include_proof     = false;
+      std::vector<std::string>      additional_tables = {};
+      std::string                   sql               = {};
    };
 
    struct TableChangeEvent

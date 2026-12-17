@@ -224,6 +224,59 @@ SCENARIO("RealtimeEventBus::publish_diff_commit emits offline-verifiable veritri
    }
 }
 
+SCENARIO("RealtimeEventBus supports live SQL subscriptions across joined tables and rejects unsafe SQL")
+{
+   GIVEN("an SSE target carrying a bounded INNER JOIN SQL query and an invalid DDL query")
+   {
+      auto bus = std::make_shared<RealtimeEventBus>(32);
+
+      auto joined = parse_realtime_query(
+          "/events/sse?service=lease&sql=SELECT%20l.id%2C%20p.title%20FROM%20LeaseTable%20l%20"
+          "INNER%20JOIN%20AssetPoolTable%20p%20ON%20l.token_id%20%3D%20p.token_id%20"
+          "WHERE%20l.status%20%3D%20%27ACTIVE%27&includeProof=true");
+      auto bad_ddl = parse_realtime_query(
+          "/events/sse?service=lease&sql=DROP%20TABLE%20LeaseTable");
+      auto bad_float = parse_realtime_query(
+          "/events/sse?service=lease&sql=SELECT%20*%20FROM%20LeaseTable%20WHERE%20rent%20%3D%2012.5");
+
+      REQUIRE(joined.has_value());
+      REQUIRE(joined->table == "LeaseTable");
+      REQUIRE(joined->additional_tables.size() == 1);
+      REQUIRE(joined->additional_tables[0] == "AssetPoolTable");
+      REQUIRE(!bad_ddl.has_value());
+      REQUIRE(!bad_float.has_value());
+
+      WHEN("writes commit to either LeaseTable or joined AssetPoolTable")
+      {
+         std::vector<TableChangeEvent> received;
+         auto handle = bus->subscribe(*joined, [&](const TableChangeEvent& ev) {
+            received.push_back(ev);
+         });
+
+         ChangeSet cs1;
+         cs1.on_write(bspan("lease/1"));
+         bus->publish_commit(20, "lease", "LeaseTable", cs1);
+
+         ChangeSet cs2;
+         cs2.on_write(bspan("pool/1042"));
+         bus->publish_commit(21, "lease", "AssetPoolTable", cs2);
+
+         ChangeSet cs_other;
+         cs_other.on_write(bspan("unrelated/1"));
+         bus->publish_commit(22, "lease", "RiskPoolTable", cs_other);
+
+         THEN("both joined tables notify the subscriber while unrelated tables do not")
+         {
+            REQUIRE(received.size() == 2);
+            REQUIRE(received[0].table == "LeaseTable");
+            REQUIRE(received[0].block_num == 20);
+            REQUIRE(received[1].table == "AssetPoolTable");
+            REQUIRE(received[1].block_num == 21);
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie RealtimeEventBus & Action Gateway BDD Suite");

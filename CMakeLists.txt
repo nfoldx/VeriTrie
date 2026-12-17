@@ -18,6 +18,7 @@ add_library(veritrie
    src/sal.cpp
    src/cow_art.cpp
    src/dwal_engine.cpp
+   src/live_sql.cpp
    src/merkleizer.cpp
    src/merkle_verify.cpp
    src/node_mode.cpp
@@ -61,6 +62,10 @@ veritrie_register_test(veritrie-tx-tests)
 add_executable(veritrie-realtime-tests test/realtime_bus_bdd_tests.cpp)
 target_link_libraries(veritrie-realtime-tests PUBLIC veritrie)
 veritrie_register_test(veritrie-realtime-tests)
+
+add_executable(veritrie-live-sql-tests test/live_sql_bdd_tests.cpp)
+target_link_libraries(veritrie-live-sql-tests PUBLIC veritrie)
+veritrie_register_test(veritrie-live-sql-tests)
 
 add_executable(veritrie-node-mode-tests test/node_mode_bdd_tests.cpp)
 target_link_libraries(veritrie-node-mode-tests PUBLIC veritrie)

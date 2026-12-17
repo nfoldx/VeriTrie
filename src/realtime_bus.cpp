@@ -1,4 +1,5 @@
 #include <veritrie/realtime_bus.hpp>
+#include <veritrie/live_sql.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -42,6 +43,22 @@ namespace veritrie
          for (char c : s)
          {
             if (!is_valid_slug_char(c, true) && c != '\'')
+               return false;
+         }
+         return true;
+      }
+
+      bool is_valid_table_ident(std::string_view s) noexcept
+      {
+         if (s.empty() || s.size() > 128)
+            return false;
+         const auto first = static_cast<unsigned char>(s.front());
+         if (!std::isalpha(first) && s.front() != '_')
+            return false;
+         for (char c : s)
+         {
+            const auto uc = static_cast<unsigned char>(c);
+            if (!std::isalnum(uc) && c != '_')
                return false;
          }
          return true;
@@ -168,6 +185,23 @@ namespace veritrie
          return false;
       }
 
+      bool filter_matches_commit(const SubscriptionFilter& filter,
+                                 std::string_view          service,
+                                 std::string_view          table,
+                                 const ChangeSet&          writes) noexcept
+      {
+         if (filter.service != service)
+            return false;
+         if (filter.table == table)
+            return changeset_matches_prefix(writes, filter.key_prefix);
+         for (const auto& extra : filter.additional_tables)
+         {
+            if (extra == table)
+               return true;
+         }
+         return false;
+      }
+
       std::optional<std::uint64_t> parse_u64(std::string_view s) noexcept
       {
          if (s.empty())
@@ -249,6 +283,7 @@ namespace veritrie
 
       SubscriptionFilter filter;
       filter.last_event_id = header_last_event_id;
+      std::vector<std::string> requested_tables;
 
       std::size_t pos = 0;
       while (pos < query.size())
@@ -271,6 +306,26 @@ namespace veritrie
          {
             filter.table = std::move(val);
          }
+         else if (key == "sql")
+         {
+            filter.sql = std::move(val);
+         }
+         else if (key == "tables")
+         {
+            std::size_t tpos = 0;
+            while (tpos < val.size())
+            {
+               auto comma = val.find(',', tpos);
+               auto item  = std::string_view(val).substr(
+                   tpos, comma == std::string_view::npos ? val.size() - tpos : comma - tpos);
+               tpos = (comma == std::string_view::npos) ? val.size() : comma + 1;
+               if (item.empty())
+                  continue;
+               if (!is_valid_table_ident(item))
+                  return std::nullopt;
+               requested_tables.emplace_back(item);
+            }
+         }
          else if (key == "prefix")
          {
             filter.key_prefix.resize(val.size());
@@ -287,6 +342,42 @@ namespace veritrie
          else if (key == "includeProof")
          {
             filter.include_proof = (val == "1" || val == "true");
+         }
+      }
+
+      if (!filter.sql.empty())
+      {
+         auto parsed_sql = parse_live_sql(filter.sql);
+         if (!parsed_sql.query.has_value())
+            return std::nullopt;
+         const auto& q = *parsed_sql.query;
+         if (filter.table.empty())
+            filter.table = q.source_name;
+         else if (filter.table != q.source_name)
+            return std::nullopt;
+
+         for (const auto& j : q.joins)
+         {
+            if (j.table != filter.table &&
+                std::find(filter.additional_tables.begin(), filter.additional_tables.end(),
+                          j.table) == filter.additional_tables.end())
+            {
+               filter.additional_tables.push_back(j.table);
+            }
+         }
+      }
+
+      for (const auto& t : requested_tables)
+      {
+         if (filter.table.empty())
+         {
+            filter.table = t;
+         }
+         else if (t != filter.table &&
+                  std::find(filter.additional_tables.begin(), filter.additional_tables.end(), t) ==
+                      filter.additional_tables.end())
+         {
+            filter.additional_tables.push_back(t);
          }
       }
 
@@ -439,9 +530,8 @@ namespace veritrie
             {
                if (entry.event.seq_id <= since)
                   continue;
-               if (entry.event.service != filter.service || entry.event.table != filter.table)
-                  continue;
-               if (!changeset_matches_prefix(entry.writes, filter.key_prefix))
+               if (!filter_matches_commit(filter, entry.event.service, entry.event.table,
+                                          entry.writes))
                   continue;
                replay.push_back(entry.event);
             }
@@ -503,9 +593,7 @@ namespace veritrie
          targets.reserve(_impl->subscribers.size());
          for (const auto& [_, sub] : _impl->subscribers)
          {
-            if (sub.filter.service != event.service || sub.filter.table != event.table)
-               continue;
-            if (!changeset_matches_prefix(changes, sub.filter.key_prefix))
+            if (!filter_matches_commit(sub.filter, event.service, event.table, changes))
                continue;
             if (sub.callback)
                targets.push_back(sub.callback);
@@ -565,9 +653,7 @@ namespace veritrie
       {
          if (entry.event.seq_id <= since)
             continue;
-         if (entry.event.service != filter.service || entry.event.table != filter.table)
-            continue;
-         if (!changeset_matches_prefix(entry.writes, filter.key_prefix))
+         if (!filter_matches_commit(filter, entry.event.service, entry.event.table, entry.writes))
             continue;
          out.push_back(entry.event);
       }
