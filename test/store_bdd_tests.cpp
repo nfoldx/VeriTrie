@@ -371,6 +371,117 @@ SCENARIO("Temporary stores isolate sibling temp paths, clone() isolates mutation
    }
 }
 
+SCENARIO("Store enforces exclusive writer locking while permitting concurrent ReadOnly readers")
+{
+   GIVEN("an already open writable Store")
+   {
+      ScopedDir dir{"veritrie_store_flock"};
+      Store     writer{dir.path, StoreConfig{.segment_bytes = 64 * 1024}, OpenMode::Create};
+      {
+         auto ws = writer.start_write_session();
+         ArtRoot r;
+         ws->upsert(r, cspan("guard/key"), cspan("live-value"));
+         ws->set_top_root(r);
+      }
+
+      WHEN("a second writable Store tries Create, ReadWrite, or Trunc on the same directory")
+      {
+         for (OpenMode m : {OpenMode::Create, OpenMode::ReadWrite, OpenMode::Trunc})
+         {
+            bool locked_out = false;
+            try
+            {
+               Store second{dir.path, StoreConfig{.segment_bytes = 64 * 1024}, m};
+            }
+            catch (const std::runtime_error&)
+            {
+               locked_out = true;
+            }
+            REQUIRE(locked_out);
+         }
+
+         THEN("the first writer's state remains intact (never truncated) and ReadOnly opens cleanly")
+         {
+            Store ro{dir.path, StoreConfig{.segment_bytes = 64 * 1024}, OpenMode::ReadOnly};
+            auto  ws = ro.start_write_session();
+            auto  v  = ws->get(ws->get_top_root(), cspan("guard/key"));
+            REQUIRE(v.has_value() && str(*v) == "live-value");
+         }
+      }
+   }
+}
+
+SCENARIO("Store checkpoints accelerate tail recovery via veritrie.ckpt and auto-demote hot segments")
+{
+   GIVEN("a Store configured with small hot_cache_budget_bytes and auto_compact_bytes")
+   {
+      ScopedDir dir{"veritrie_store_ckpt_budget"};
+
+      {
+         Store store{dir.path,
+                     StoreConfig{.segment_bytes          = 4096,
+                                 .sync                   = SyncPolicy::Flush,
+                                 .hot_cache_budget_bytes = 4096,
+                                 .auto_compact_bytes     = 8192},
+                     OpenMode::Create};
+         auto  ws = store.start_write_session();
+         ArtRoot root;
+         for (int i = 0; i < 40; ++i)
+         {
+            std::string val(320, static_cast<char>('A' + (i % 26)));
+            ws->upsert(root, "k/" + std::to_string(i), val);
+            ws->set_top_root(root);
+         }
+         REQUIRE(store.allocator().stats().hot_segment_bytes <= 8192);
+
+         // Explicitly force an inline checkpoint + incremental trailing commit
+         store.checkpoint();
+         ws->upsert(root, cspan("k/tail"), cspan("post-ckpt-value"));
+         ws->set_top_root(root);
+         REQUIRE(std::filesystem::exists(dir.path / "veritrie.ckpt"));
+      }
+
+      WHEN("reopening from veritrie.ckpt, corrupting the sidecar falls back cleanly, and compact resets offset")
+      {
+         {
+            Store rw{dir.path, StoreConfig{.segment_bytes = 4096}, OpenMode::ReadWrite};
+            REQUIRE(rw.last_recovery_offset() > 8);
+            auto ws   = rw.start_write_session();
+            auto top  = ws->get_top_root();
+            auto v0   = ws->get(top, cspan("k/0"));
+            auto v39  = ws->get(top, cspan("k/39"));
+            auto vtl  = ws->get(top, cspan("k/tail"));
+            REQUIRE(v0.has_value() && str(*v0) == std::string(320, 'A'));
+            REQUIRE(v39.has_value() && str(*v39) == std::string(320, 'N'));
+            REQUIRE(vtl.has_value() && str(*vtl) == "post-ckpt-value");
+         }
+
+         // Corrupt veritrie.ckpt -> Store must silently fall back to offset 8 full recovery
+         {
+            std::ofstream ofs(dir.path / "veritrie.ckpt", std::ios::binary | std::ios::trunc);
+            ofs << "CORRUPTED_CKPT_HINT";
+         }
+         {
+            Store rw_fallback{dir.path, StoreConfig{.segment_bytes = 4096}, OpenMode::ReadWrite};
+            REQUIRE(rw_fallback.last_recovery_offset() == 8);
+            auto ws = rw_fallback.start_write_session();
+            auto v  = ws->get(ws->get_top_root(), cspan("k/tail"));
+            REQUIRE(v.has_value() && str(*v) == "post-ckpt-value");
+
+            rw_fallback.compact();
+         }
+
+         {
+            Store rw_after_compact{dir.path, StoreConfig{.segment_bytes = 4096}, OpenMode::ReadWrite};
+            REQUIRE(rw_after_compact.last_recovery_offset() == 8);
+            auto ws = rw_after_compact.start_write_session();
+            auto v  = ws->get(ws->get_top_root(), cspan("k/tail"));
+            REQUIRE(v.has_value() && str(*v) == "post-ckpt-value");
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie Store / Delta / Recovery / Compaction BDD Suite");

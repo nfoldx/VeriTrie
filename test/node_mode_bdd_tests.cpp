@@ -3,6 +3,7 @@
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/node_mode.hpp>
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -53,19 +54,20 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
 {
    GIVEN("a ModeRuntime in Anchor mode with anchor_interval_commits = 3")
    {
-      ScopedDir   dir{"mode_anchor_checkpoints"};
-      ModeRuntime rt{dir.path, NodeModeConfig{
-                                   .mode                    = NodeExecutionMode::Anchor,
-                                   .anchor_interval_commits = 3,
-                                   .producer_name           = "coldflower-nyc",
-                                   .segment_bytes           = 64 * 1024,
-                               }};
+      ScopedDir dir{"mode_anchor_checkpoints"};
+      auto      rt = std::make_unique<ModeRuntime>(
+          dir.path, NodeModeConfig{
+                        .mode                    = NodeExecutionMode::Anchor,
+                        .anchor_interval_commits = 3,
+                        .producer_name           = "coldflower-nyc",
+                        .segment_bytes           = 64 * 1024,
+                    });
 
       WHEN("three commits are applied")
       {
-         auto c1 = rt.commit_kv(bspan("order/1"), bspan("paid:1500"));
-         auto c2 = rt.commit_kv(bspan("order/2"), bspan("paid:3000"));
-         auto c3 = rt.commit_kv(bspan("order/3"), bspan("paid:4500"));
+         auto c1 = rt->commit_kv(bspan("order/1"), bspan("paid:1500"));
+         auto c2 = rt->commit_kv(bspan("order/2"), bspan("paid:3000"));
+         auto c3 = rt->commit_kv(bspan("order/3"), bspan("paid:4500"));
 
          THEN("checkpoint emits on commit 3 and prove_key matches the checkpoint root offline")
          {
@@ -75,13 +77,16 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
             REQUIRE(c3->commit_seq == 3);
             REQUIRE(c3->state_root_hex.size() == 64);
 
-            auto bundle = rt.prove_key(bspan("order/2"));
+            auto bundle = rt->prove_key(bspan("order/2"));
             REQUIRE(bundle.anchor.state_root == c3->state_root);
             REQUIRE(bundle.anchor.producer == "coldflower-nyc");
             REQUIRE(verify_anchored_proof(bundle));
 
             const std::string json = anchored_proof_to_json(bundle);
             REQUIRE(json.find("\"version\":\"veritrie.state_proof.v1\"") != std::string::npos);
+
+            // Release exclusive writer lock before simulating a restarted runtime instance.
+            rt.reset();
 
             ModeRuntime reopened{dir.path, NodeModeConfig{
                                                .mode                    = NodeExecutionMode::Anchor,

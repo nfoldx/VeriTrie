@@ -233,9 +233,8 @@ namespace veritrie
 
    struct SegmentAllocator::Impl
    {
-      static constexpr std::size_t kMaxControlSlots = 1u << 22;  // 4M slots (32 MiB demand-paged)
-      static constexpr std::size_t kMaxSegments     = 1u << 16;  // 65,536 segments
-      static constexpr std::size_t kReaderStripes   = 16;
+      static constexpr std::size_t kMaxSegments   = 1u << 16;  // 65,536 segments
+      static constexpr std::size_t kReaderStripes = 16;
 
       struct SegmentSlot
       {
@@ -250,6 +249,7 @@ namespace veritrie
 
       std::filesystem::path            dir;
       SalConfig                        cfg;
+      std::size_t                      max_control_slots  = 0;
       std::size_t                      segment_bytes      = 0;
       std::size_t                      segment_cachelines = 0;
       int                              cold_fd            = -1;
@@ -263,11 +263,12 @@ namespace veritrie
       std::vector<HotBufferPtr>  owned_hot_buffers;
       std::vector<std::uint32_t> cold_segment_order;  // ordered by cold_file_offset
 
-      mutable std::mutex        alloc_mutex;
-      std::uint32_t             active_hot_seg = 0;
-      std::uint32_t             next_seg_id    = 0;
-      std::uint32_t             high_water_id  = 0;  // slot 0 reserved as null
-      std::deque<std::uint32_t> free_ids;
+      mutable std::mutex         alloc_mutex;
+      std::uint32_t              active_hot_seg = 0;
+      std::uint32_t              next_seg_id    = 0;
+      std::uint32_t              high_water_id  = 0;  // slot 0 reserved as null
+      std::deque<std::uint32_t>  free_ids;
+      std::vector<std::uint64_t> free_bitmap;  // O(1) membership guard mirroring free_ids
 
       mutable std::mutex     deferred_mutex;
       std::deque<PtrAddress> deferred_queue;
@@ -288,21 +289,34 @@ namespace veritrie
 
       Impl(const std::filesystem::path& d, SalConfig c) : dir(d), cfg(c)
       {
-         std::filesystem::create_directories(dir);
+         max_control_slots =
+             std::clamp<std::size_t>(cfg.max_control_slots, 1024ull, 1ull << 28);
          std::size_t min_seg = std::max<std::size_t>(cfg.segment_bytes, 4096);
          segment_cachelines  = std::bit_ceil(align_up(min_seg, kCachelineBytes) / kCachelineBytes);
          segment_bytes       = segment_cachelines * kCachelineBytes;
          mfu_difficulty.store(std::max(1u, cfg.mfu_difficulty), std::memory_order_relaxed);
 
-         ctrl_mmap_bytes = kMaxControlSlots * sizeof(std::atomic<std::uint64_t>);
-         void* mem       = ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+         // Reserve virtual control and generation arrays with MAP_NORESERVE so Linux
+         // demand-pages untouched slots with zero upfront RSS while keeping ~2ns raw base
+         // pointers stable for lock-free hot reads without array reallocation stalls.
+         ctrl_mmap_bytes = max_control_slots * sizeof(std::atomic<std::uint64_t>);
+         int map_flags   = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+         map_flags |= MAP_NORESERVE;
+#endif
+         void* mem = ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+         if (mem == MAP_FAILED)
+            mem = ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
          if (mem == MAP_FAILED)
             throw std::bad_alloc();
          controls = static_cast<std::atomic<std::uint64_t>*>(mem);
 
-         void* gen_mem = ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+         void* gen_mem =
+             ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+         if (gen_mem == MAP_FAILED)
+            gen_mem = ::mmap(nullptr, ctrl_mmap_bytes, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
          if (gen_mem == MAP_FAILED)
          {
             ::munmap(controls, ctrl_mmap_bytes);
@@ -311,10 +325,30 @@ namespace veritrie
          }
          slot_gens = static_cast<std::atomic<std::uint64_t>*>(gen_mem);
 
-         auto cold_path = dir / "segments.cold";
-         cold_fd        = ::open(cold_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+         if (cfg.ephemeral_cold_file)
+         {
+            // ReadOnly stores never create or truncate dir/segments.cold owned by another process.
+            std::string tmpl =
+                (std::filesystem::temp_directory_path() / "veritrie_cold_XXXXXX").string();
+            cold_fd = ::mkstemp(tmpl.data());
+            if (cold_fd >= 0)
+               ::unlink(tmpl.c_str());
+         }
+         else
+         {
+            std::filesystem::create_directories(dir);
+            auto cold_path = dir / "segments.cold";
+            cold_fd =
+                ::open(cold_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+         }
          if (cold_fd < 0)
-            throw std::runtime_error("Failed to open SAL cold segment file: " + cold_path.string());
+         {
+            ::munmap(slot_gens, ctrl_mmap_bytes);
+            ::munmap(controls, ctrl_mmap_bytes);
+            slot_gens = nullptr;
+            controls  = nullptr;
+            throw std::runtime_error("Failed to open SAL cold segment file in " + dir.string());
+         }
 
          cold_reader    = std::make_unique<AsyncColdReader>(cold_fd, cfg.enable_io_uring);
          active_hot_seg = create_hot_segment_locked();
@@ -368,6 +402,32 @@ namespace veritrie
          return {active_hot_seg, wpos};
       }
 
+      void mark_slot_free_locked(std::uint32_t id, bool front = true)
+      {
+         const std::size_t   word = static_cast<std::size_t>(id) >> 6;
+         const std::uint64_t bit  = 1ull << (id & 63u);
+         if (word >= free_bitmap.size())
+            free_bitmap.resize(word + 1, 0ull);
+         if ((free_bitmap[word] & bit) == 0)
+         {
+            free_bitmap[word] |= bit;
+            if (front)
+               free_ids.push_front(id);
+            else
+               free_ids.push_back(id);
+         }
+      }
+
+      bool try_claim_free_bit_locked(std::uint32_t id) noexcept
+      {
+         const std::size_t   word = static_cast<std::size_t>(id) >> 6;
+         const std::uint64_t bit  = 1ull << (id & 63u);
+         if (word >= free_bitmap.size() || (free_bitmap[word] & bit) == 0)
+            return false;
+         free_bitmap[word] &= ~bit;
+         return true;
+      }
+
       std::uint32_t claim_control_slot_locked(PtrAddress hint)
       {
          auto bump_gen = [&](std::uint32_t id) -> std::uint32_t
@@ -376,14 +436,14 @@ namespace veritrie
             return id;
          };
 
-         // 1. Try 16-slot cacheline-co-located sibling group first when locality_hint is set!
+         // 1. Try 16-slot cacheline-co-located sibling group first when locality_hint is set.
+         // free_bitmap turns hinted slot claims from O(|free_ids|) scan+erase into O(1).
          if (hint)
          {
             std::uint32_t group_base = (hint.value / kSiblingGroupSlots) * kSiblingGroupSlots;
             std::uint32_t start      = std::max<std::uint32_t>(1u, group_base);
-            std::uint32_t end        = std::min<std::uint32_t>(
-                static_cast<std::uint32_t>(kMaxControlSlots),
-                group_base + static_cast<std::uint32_t>(kSiblingGroupSlots));
+            std::uint32_t end        = static_cast<std::uint32_t>(std::min<std::size_t>(
+                max_control_slots, static_cast<std::size_t>(group_base) + kSiblingGroupSlots));
             for (std::uint32_t cand = start; cand < end; ++cand)
             {
                if (cand > high_water_id)
@@ -392,33 +452,32 @@ namespace veritrie
                   while (high_water_id + 1 < cand)
                   {
                      ++high_water_id;
-                     free_ids.push_back(high_water_id);
+                     mark_slot_free_locked(high_water_id, /*front=*/false);
                   }
                   high_water_id = cand;
                   return bump_gen(cand);
                }
-               if (controls[cand].load(std::memory_order_acquire) == 0)
+               if (controls[cand].load(std::memory_order_acquire) == 0 &&
+                   try_claim_free_bit_locked(cand))
                {
-                  auto it = std::find(free_ids.begin(), free_ids.end(), cand);
-                  if (it != free_ids.end())
-                  {
-                     free_ids.erase(it);
-                     return bump_gen(cand);
-                  }
+                  return bump_gen(cand);
                }
             }
          }
 
-         // 2. Otherwise pop from free list or bump high_water_id
+         // 2. Pop from LIFO/FIFO free queue, skipping entries already claimed via locality_hint.
          while (!free_ids.empty())
          {
             std::uint32_t id = free_ids.front();
             free_ids.pop_front();
-            if (controls[id].load(std::memory_order_acquire) == 0)
+            if (controls[id].load(std::memory_order_acquire) == 0 &&
+                try_claim_free_bit_locked(id))
+            {
                return bump_gen(id);
+            }
          }
 
-         if (high_water_id + 1 >= kMaxControlSlots)
+         if (static_cast<std::size_t>(high_water_id) + 1 >= max_control_slots)
             throw std::runtime_error("SAL control table exhausted");
          return bump_gen(++high_water_id);
       }
@@ -486,7 +545,7 @@ namespace veritrie
 
    std::uint32_t SegmentAllocator::retain(PtrAddress addr, std::uint32_t delta)
    {
-      if (!addr || addr.value >= Impl::kMaxControlSlots)
+      if (!addr || addr.value >= _impl->max_control_slots)
          throw std::out_of_range("SAL retain on invalid PtrAddress");
       if (delta == 0)
          return ref_count(addr);
@@ -518,14 +577,14 @@ namespace veritrie
 
    ControlWord SegmentAllocator::inspect_control(PtrAddress addr) const noexcept
    {
-      if (!addr || addr.value >= Impl::kMaxControlSlots)
+      if (!addr || addr.value >= _impl->max_control_slots)
          return {};
       return ControlWord{_impl->controls[addr.value].load(std::memory_order_acquire)};
    }
 
    bool SegmentAllocator::release(PtrAddress addr)
    {
-      if (!addr || addr.value >= Impl::kMaxControlSlots)
+      if (!addr || addr.value >= _impl->max_control_slots)
          return false;
 
       auto&         slot = _impl->controls[addr.value];
@@ -586,7 +645,7 @@ namespace veritrie
 
    std::uint64_t SegmentAllocator::slot_generation(PtrAddress addr) const noexcept
    {
-      if (!addr || addr.value >= Impl::kMaxControlSlots)
+      if (!addr || addr.value >= _impl->max_control_slots)
          return 0;
       return _impl->slot_gens[addr.value].load(std::memory_order_acquire);
    }
@@ -697,7 +756,7 @@ namespace veritrie
          _impl->controls[addr.value].store(0, std::memory_order_release);
          {
             std::lock_guard alk{_impl->alloc_mutex};
-            _impl->free_ids.push_front(addr.value);
+            _impl->mark_slot_free_locked(addr.value, /*front=*/true);
          }
          _impl->live_objects.fetch_sub(1, std::memory_order_relaxed);
          ++drained;
@@ -711,7 +770,7 @@ namespace veritrie
        std::optional<std::vector<std::byte>>& cold_buf,
        std::uint64_t&                         hot_token)
    {
-      if (!addr || addr.value >= Impl::kMaxControlSlots)
+      if (!addr || addr.value >= _impl->max_control_slots)
          throw std::out_of_range("SAL read on invalid PtrAddress");
 
       auto&         slot = _impl->controls[addr.value];
@@ -829,10 +888,16 @@ namespace veritrie
       return {cold_buf->data() + sizeof(AllocHeader), hdr->payload_size};
    }
 
-   std::size_t SegmentAllocator::demote_sealed_hot_segments()
+   std::size_t SegmentAllocator::demote_to_budget(std::size_t max_hot_bytes)
    {
       std::lock_guard lk{_impl->alloc_mutex};
-      std::size_t     demoted = 0;
+      if (max_hot_bytes > 0 &&
+          _impl->owned_hot_buffers.size() * _impl->segment_bytes <= max_hot_bytes)
+      {
+         return 0;
+      }
+
+      std::size_t demoted = 0;
 
       auto unmap_hot_buffer = [&](std::uint32_t sid, std::byte* hot_ptr)
       {
@@ -854,6 +919,12 @@ namespace veritrie
 
       for (std::uint32_t sid = 0; sid < _impl->next_seg_id; ++sid)
       {
+         if (max_hot_bytes > 0 &&
+             _impl->owned_hot_buffers.size() * _impl->segment_bytes <= max_hot_bytes)
+         {
+            break;
+         }
+
          auto& seg = _impl->segments[sid];
          if (!seg.in_use.load(std::memory_order_relaxed) ||
              seg.is_cold.load(std::memory_order_relaxed) ||
@@ -928,6 +999,11 @@ namespace veritrie
       return demoted;
    }
 
+   std::size_t SegmentAllocator::demote_sealed_hot_segments()
+   {
+      return demote_to_budget(0);
+   }
+
    std::size_t SegmentAllocator::prune_tail()
    {
       std::lock_guard lk{_impl->alloc_mutex};
@@ -987,6 +1063,8 @@ namespace veritrie
             else
                ++s.hot_segments;
          }
+         s.hot_segment_bytes =
+             static_cast<std::uint64_t>(_impl->owned_hot_buffers.size()) * _impl->segment_bytes;
       }
       return s;
    }

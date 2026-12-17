@@ -194,6 +194,54 @@ SCENARIO(
    }
 }
 
+SCENARIO("SAL bitmap tracks sibling-group slot reuse under churn and enforces hot RAM budget")
+{
+   GIVEN("a SegmentAllocator with max_control_slots tuned and 4 KiB segments")
+   {
+      ScopedDir        dir{"sal_bitmap_budget"};
+      SegmentAllocator sal{dir.path,
+                           SalConfig{.segment_bytes = 4096, .max_control_slots = 8192}};
+
+      // Allocate 32 items in groups 0..2, then release half to populate free_bitmap + free_ids
+      std::vector<PtrAddress> addrs;
+      for (int i = 0; i < 32; ++i)
+      {
+         std::string payload(320, static_cast<char>('a' + (i % 26)));
+         addrs.push_back(sal.allocate(bytes_of(payload), ObjectKind::BTreeLeaf));
+      }
+      PtrAddress hint = addrs[16];  // group 1
+      for (std::size_t i = 0; i < addrs.size(); i += 2)
+      {
+         if (i != 16)
+            sal.release(addrs[i]);
+      }
+      sal.drain_deferred_releases();
+
+      WHEN("allocating with locality_hint after free churn and enforcing a 4 KiB hot budget")
+      {
+         auto colocated = sal.allocate(bytes_of(std::string(320, 'z')), ObjectKind::BTreeLeaf, hint);
+         REQUIRE(SegmentAllocator::sibling_group(colocated) == SegmentAllocator::sibling_group(hint));
+
+         // Demote until resident hot RAM <= 4096 + active segment overhead
+         const std::size_t budget  = 4096;
+         const std::size_t demoted = sal.demote_to_budget(budget);
+         REQUIRE(demoted >= 1);
+
+         THEN("resident hot_segment_bytes stays within budget and all cold objects remain readable")
+         {
+            const auto st = sal.stats();
+            REQUIRE(st.hot_segment_bytes <= budget + 4096);
+            REQUIRE(st.cold_segments >= 1);
+
+            auto got = sal.read(addrs[1], [](ObjectKind, std::span<const std::byte> sp) {
+               return str_of(sp);
+            });
+            REQUIRE(got == std::string(320, 'b'));
+         }
+      }
+   }
+}
+
 int main()
 {
    return bdd_lite::run_all("VeriTrie SAL (Segment Allocator Library) BDD Suite");

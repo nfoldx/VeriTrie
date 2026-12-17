@@ -96,16 +96,20 @@ namespace veritrie
 
    struct SalConfig
    {
-      std::size_t   segment_bytes       = 32ull * 1024 * 1024;  // 32 MiB default (tunable in tests)
-      std::size_t   initial_control_cap = 1024;
-      std::uint32_t mfu_difficulty  = 1;  // Promotion probability = 1 / (difficulty^2) after mark
-      bool          enable_io_uring = true;
+      std::size_t   segment_bytes          = 32ull * 1024 * 1024;  // 32 MiB default (tunable in tests)
+      std::size_t   initial_control_cap    = 1024;
+      std::size_t   max_control_slots      = 1u << 26;             // 67M virtual slots (demand-paged via MAP_NORESERVE)
+      std::size_t   hot_cache_budget_bytes = 0;                    // 0 = unbounded hot RAM tier
+      std::uint32_t mfu_difficulty         = 1;  // Promotion probability = 1 / (difficulty^2) after mark
+      bool          enable_io_uring        = true;
+      bool          ephemeral_cold_file    = false;  // True for ReadOnly stores: never writes dir/segments.cold
    };
 
    struct SalStats
    {
       std::size_t   live_objects         = 0;
       std::size_t   hot_segments         = 0;
+      std::uint64_t hot_segment_bytes    = 0;
       std::size_t   cold_segments        = 0;
       std::uint64_t cold_file_bytes      = 0;
       std::uint64_t cold_reads           = 0;
@@ -170,7 +174,11 @@ namespace veritrie
          return std::forward<Fn>(visitor)(kind, view);
       }
 
-      // Demote a sealed hot segment (or all non-active hot segments) to the cold segment file,
+      // Demote sealed non-active hot segments to cold storage until resident hot segment RAM
+      // fits within `max_hot_bytes` (0 = demote all sealed hot segments unconditionally).
+      std::size_t demote_to_budget(std::size_t max_hot_bytes);
+
+      // Demote all sealed non-active hot segments to the cold segment file,
       // clearing the pinned bit atomically on live ControlBlocks and unmapping hot RAM.
       std::size_t demote_sealed_hot_segments();
 

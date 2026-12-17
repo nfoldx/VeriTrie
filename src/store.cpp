@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -38,6 +39,9 @@ namespace veritrie
           std::byte{'G'}, std::byte{1},   std::byte{0},   std::byte{0},
       };
       constexpr std::uint32_t kCommitFrameMagic = 0x314C5456u;  // "VTL1"
+      constexpr std::uint32_t kCkptMagic        = 0x31435456u;  // "VTC1"
+      constexpr std::uint32_t kCkptVersion      = 1u;
+      constexpr std::size_t   kCkptFileBytes    = 24u;
       constexpr std::uint32_t kMaxFrameBytes    = 512u * 1024u * 1024u;
       constexpr std::uint8_t  kKindLeaf         = 1;
       constexpr std::uint8_t  kKindInner        = 2;
@@ -159,6 +163,136 @@ namespace veritrie
             (void)::fsync(dfd);
             ::close(dfd);
          }
+      }
+
+      // Per-open-file-description non-blocking advisory lock so accidental concurrent writers
+      // (separate processes or duplicate Store opens) fail fast before mutating veritrie.log/sal.
+      struct ExclusiveFileLock
+      {
+         int fd = -1;
+
+         ExclusiveFileLock() noexcept = default;
+
+         explicit ExclusiveFileLock(const std::filesystem::path& lock_path)
+         {
+            fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (fd < 0)
+               throw std::runtime_error("Failed to open VeriTrie lock file: " + lock_path.string());
+            if (::flock(fd, LOCK_EX | LOCK_NB) != 0)
+            {
+               const int err = errno;
+               ::close(fd);
+               fd = -1;
+               throw std::runtime_error("VeriTrie store is already locked by another writer (" +
+                                        std::string(std::strerror(err)) + "): " +
+                                        lock_path.parent_path().string());
+            }
+         }
+
+         ExclusiveFileLock(const ExclusiveFileLock&)            = delete;
+         ExclusiveFileLock& operator=(const ExclusiveFileLock&) = delete;
+
+         ExclusiveFileLock(ExclusiveFileLock&& o) noexcept : fd(o.fd) { o.fd = -1; }
+
+         ExclusiveFileLock& operator=(ExclusiveFileLock&& o) noexcept
+         {
+            if (this != &o)
+            {
+               reset();
+               fd   = o.fd;
+               o.fd = -1;
+            }
+            return *this;
+         }
+
+         ~ExclusiveFileLock() { reset(); }
+
+         void reset() noexcept
+         {
+            if (fd >= 0)
+            {
+               (void)::flock(fd, LOCK_UN);
+               ::close(fd);
+               fd = -1;
+            }
+         }
+      };
+
+      void write_checkpoint_hint(const std::filesystem::path& ckpt_path,
+                                 std::uint64_t                checkpoint_offset,
+                                 bool                         sync_dir)
+      {
+         std::array<std::byte, kCkptFileBytes> buf{};
+         const std::uint32_t                   reserved = 0;
+         std::memcpy(buf.data(), &kCkptMagic, 4);
+         std::memcpy(buf.data() + 4, &kCkptVersion, 4);
+         std::memcpy(buf.data() + 8, &checkpoint_offset, 8);
+         std::memcpy(buf.data() + 16, &reserved, 4);
+         const std::uint32_t crc = crc32_ieee({buf.data(), 20});
+         std::memcpy(buf.data() + 20, &crc, 4);
+
+         auto      tmp = ckpt_path;
+         tmp += ".tmp";
+         const int fd  = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+         if (fd < 0)
+            throw std::runtime_error("Failed to open veritrie.ckpt.tmp");
+         try
+         {
+            write_all_fd(fd, buf.data(), buf.size());
+            if (sync_dir)
+               (void)::fdatasync(fd);
+            ::close(fd);
+         }
+         catch (...)
+         {
+            ::close(fd);
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            throw;
+         }
+         std::filesystem::rename(tmp, ckpt_path);
+         if (sync_dir)
+            sync_parent_dir(ckpt_path);
+      }
+
+      std::optional<std::uint64_t> read_checkpoint_hint(const std::filesystem::path& ckpt_path) noexcept
+      {
+         const int fd = ::open(ckpt_path.c_str(), O_RDONLY | O_CLOEXEC);
+         if (fd < 0)
+            return std::nullopt;
+         std::array<std::byte, kCkptFileBytes> buf{};
+         std::size_t                           got = 0;
+         while (got < buf.size())
+         {
+            const ssize_t n = ::read(fd, buf.data() + got, buf.size() - got);
+            if (n < 0)
+            {
+               if (errno == EINTR)
+                  continue;
+               ::close(fd);
+               return std::nullopt;
+            }
+            if (n == 0)
+               break;
+            got += static_cast<std::size_t>(n);
+         }
+         ::close(fd);
+         if (got != buf.size())
+            return std::nullopt;
+
+         std::uint32_t magic    = 0;
+         std::uint32_t version  = 0;
+         std::uint64_t offset   = 0;
+         std::uint32_t stored_c = 0;
+         std::memcpy(&magic, buf.data(), 4);
+         std::memcpy(&version, buf.data() + 4, 4);
+         std::memcpy(&offset, buf.data() + 8, 8);
+         std::memcpy(&stored_c, buf.data() + 20, 4);
+         if (magic != kCkptMagic || version != kCkptVersion)
+            return std::nullopt;
+         if (crc32_ieee({buf.data(), 20}) != stored_c)
+            return std::nullopt;
+         return offset;
       }
 
       struct BinWriter
@@ -544,9 +678,14 @@ namespace veritrie
             open_mode(mode),
             is_temp(mode == OpenMode::Temporary),
             is_read_only(mode == OpenMode::ReadOnly),
-            work_dir(init_directory(dir, mode)),
+            work_dir(prepare_directory(dir, mode)),
             log_path(work_dir / "veritrie.log"),
-            sal(work_dir / "sal", SalConfig{.segment_bytes = cfg.segment_bytes}),
+            ckpt_path(work_dir / "veritrie.ckpt"),
+            write_lock(acquire_writer_lock_and_finalize(work_dir, mode)),
+            sal(work_dir / "sal",
+                SalConfig{.segment_bytes          = cfg.segment_bytes,
+                          .hot_cache_budget_bytes = cfg.hot_cache_budget_bytes,
+                          .ephemeral_cold_file    = is_read_only}),
             art(sal)
       {
          open_and_recover_log();
@@ -556,7 +695,9 @@ namespace veritrie
       {
          top_root.reset();
          local_root.reset();
-         art.drain_garbage();
+         while (art.drain_garbage(4096) > 0)
+         {
+         }
          if (log_fd >= 0)
          {
             ::close(log_fd);
@@ -564,12 +705,13 @@ namespace veritrie
          }
          if (is_temp)
          {
+            write_lock.reset();
             std::error_code ec;
             std::filesystem::remove_all(work_dir, ec);
          }
       }
 
-      static std::filesystem::path init_directory(const std::filesystem::path& dir, OpenMode mode)
+      static std::filesystem::path prepare_directory(const std::filesystem::path& dir, OpenMode mode)
       {
          if (mode == OpenMode::Temporary)
             return make_temp_work_dir(dir);
@@ -592,11 +734,6 @@ namespace veritrie
             if (!std::filesystem::exists(log, ec))
                throw std::runtime_error("VeriTrie store does not exist at target directory");
          }
-         else if (mode == OpenMode::Trunc)
-         {
-            std::filesystem::remove(log, ec);
-            std::filesystem::remove_all(dir / "sal", ec);
-         }
 
          if (mode != OpenMode::ReadOnly)
             std::filesystem::create_directories(dir);
@@ -604,9 +741,38 @@ namespace veritrie
          return dir;
       }
 
+      // Lock ordering invariant: acquire veritrie.lock BEFORE truncating any existing files or
+      // constructing SegmentAllocator (whose ctor opens/truncates sal/segments.cold).
+      static ExclusiveFileLock acquire_writer_lock_and_finalize(const std::filesystem::path& dir,
+                                                                OpenMode                     mode)
+      {
+         if (mode == OpenMode::ReadOnly)
+            return {};
+
+         ExclusiveFileLock lock{dir / "veritrie.lock"};
+
+         std::error_code ec;
+         if (mode == OpenMode::CreateNew)
+         {
+            if (std::filesystem::exists(dir / "veritrie.log", ec) ||
+                std::filesystem::exists(dir / "sal", ec))
+            {
+               throw std::runtime_error("VeriTrie store already exists at target directory");
+            }
+         }
+         else if (mode == OpenMode::Trunc)
+         {
+            std::filesystem::remove(dir / "veritrie.log", ec);
+            std::filesystem::remove(dir / "veritrie.ckpt", ec);
+            std::filesystem::remove_all(dir / "sal", ec);
+         }
+
+         return lock;
+      }
+
       void open_and_recover_log()
       {
-         const int flags = is_read_only ? O_RDONLY : (O_RDWR | O_CREAT);
+         const int flags = is_read_only ? O_RDONLY : (O_RDWR | O_CREAT | O_CLOEXEC);
          log_fd          = ::open(log_path.c_str(), flags, 0644);
          if (log_fd < 0)
             throw std::runtime_error("Failed to open veritrie.log: " + log_path.string());
@@ -623,18 +789,75 @@ namespace veritrie
             write_all_fd(log_fd, kLogFileMagic.data(), kLogFileMagic.size());
             if (cfg.sync != SyncPolicy::None)
                ::fdatasync(log_fd);
-            log_offset = kLogFileMagic.size();
+            log_offset                 = kLogFileMagic.size();
+            last_checkpoint_offset     = kLogFileMagic.size();
+            last_checkpoint_end_offset = kLogFileMagic.size();
+            recovered_from_offset      = kLogFileMagic.size();
             return;
          }
 
-         std::vector<std::byte> file_buf(file_size);
+         if (file_size < kLogFileMagic.size())
+            throw std::runtime_error("Invalid veritrie.log header magic");
+
+         std::array<std::byte, kLogFileMagic.size()> hdr{};
+         std::size_t                                 hdr_read = 0;
+         while (hdr_read < hdr.size())
+         {
+            const ssize_t n = ::pread(log_fd, hdr.data() + hdr_read, hdr.size() - hdr_read,
+                                      static_cast<off_t>(hdr_read));
+            if (n < 0)
+            {
+               if (errno == EINTR)
+                  continue;
+               throw std::runtime_error("pread(veritrie.log header) failed");
+            }
+            if (n == 0)
+               break;
+            hdr_read += static_cast<std::size_t>(n);
+         }
+         if (hdr_read != kLogFileMagic.size() ||
+             std::memcmp(hdr.data(), kLogFileMagic.data(), kLogFileMagic.size()) != 0)
+         {
+            throw std::runtime_error("Invalid veritrie.log header magic");
+         }
+
+         if (file_size == kLogFileMagic.size())
+         {
+            log_offset                 = kLogFileMagic.size();
+            last_checkpoint_offset     = kLogFileMagic.size();
+            last_checkpoint_end_offset = kLogFileMagic.size();
+            recovered_from_offset      = kLogFileMagic.size();
+            if (!is_read_only && ::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
+               throw std::runtime_error("lseek(veritrie.log) failed");
+            return;
+         }
+
+         // Fast startup path: when veritrie.ckpt points to a verified full-DAG checkpoint frame,
+         // replay only the tail [ckpt_off, file_size). Fall back cleanly to offset 8 if missing or stale.
+         if (auto hint = read_checkpoint_hint(ckpt_path);
+             hint.has_value() && *hint > kLogFileMagic.size() && *hint < file_size)
+         {
+            if (replay_from_offset(static_cast<std::size_t>(*hint), file_size,
+                                   /*allow_fallback=*/true))
+            {
+               return;
+            }
+         }
+
+         (void)replay_from_offset(kLogFileMagic.size(), file_size, /*allow_fallback=*/false);
+      }
+
+      bool replay_from_offset(std::size_t start_off, std::size_t file_size, bool allow_fallback)
+      {
+         const std::size_t      tail_len = file_size - start_off;
+         std::vector<std::byte> buf(tail_len);
          std::size_t            read_total = 0;
-         while (read_total < file_size)
+         while (read_total < tail_len)
          {
             const ssize_t n = ::pread(log_fd,
-                                      file_buf.data() + read_total,
-                                      file_size - read_total,
-                                      static_cast<off_t>(read_total));
+                                      buf.data() + read_total,
+                                      tail_len - read_total,
+                                      static_cast<off_t>(start_off + read_total));
             if (n < 0)
             {
                if (errno == EINTR)
@@ -645,74 +868,75 @@ namespace veritrie
                break;
             read_total += static_cast<std::size_t>(n);
          }
-         file_buf.resize(read_total);
-
-         if (file_buf.size() < kLogFileMagic.size() ||
-             std::memcmp(file_buf.data(), kLogFileMagic.data(), kLogFileMagic.size()) != 0)
-         {
-            throw std::runtime_error("Invalid veritrie.log header magic");
-         }
+         buf.resize(read_total);
 
          std::unordered_map<std::uint64_t, CatalogNode> catalog;
-         std::uint64_t                                  max_pid       = 0;
-         std::uint64_t                                  final_top_pid = 0;
-         std::uint64_t                                  final_loc_pid = 0;
-         std::uint64_t                                  last_seq      = 0;
-         std::size_t                                    off           = kLogFileMagic.size();
+         std::uint64_t                                  max_pid         = 0;
+         std::uint64_t                                  final_top_pid   = 0;
+         std::uint64_t                                  final_loc_pid   = 0;
+         std::uint64_t                                  last_seq        = 0;
+         std::size_t                                    rel             = 0;
+         std::size_t                                    parsed_frames   = 0;
+         std::size_t                                    first_frame_end = start_off;
+         std::optional<std::size_t>                     truncate_to;
 
-         auto handle_torn_tail = [&](std::size_t valid_end, const char* reason)
+         auto on_bad_tail = [&](std::size_t abs_frame_start, const char* reason) -> bool
          {
+            if (allow_fallback && parsed_frames == 0)
+               return false;
             if (is_read_only)
                throw std::runtime_error(std::string("ReadOnly store rejected torn veritrie.log: ") +
                                         reason);
-            if (::ftruncate(log_fd, static_cast<off_t>(valid_end)) != 0)
-               throw std::runtime_error("ftruncate(veritrie.log) failed");
-            ::fdatasync(log_fd);
-            off = valid_end;
+            truncate_to = abs_frame_start;
+            return true;
          };
 
-         while (off < file_buf.size())
+         while (rel < buf.size())
          {
-            const std::size_t frame_start = off;
-            constexpr std::size_t kHdrBytes = 16;
-            if (file_buf.size() - off < kHdrBytes + sizeof(std::uint32_t))
+            const std::size_t     frame_start_abs = start_off + rel;
+            constexpr std::size_t kHdrBytes       = 16;
+            if (buf.size() - rel < kHdrBytes + sizeof(std::uint32_t))
             {
-               handle_torn_tail(frame_start, "truncated frame header");
+               if (!on_bad_tail(frame_start_abs, "truncated frame header"))
+                  return false;
                break;
             }
 
-            std::uint32_t magic   = 0;
-            std::uint32_t plen    = 0;
-            std::uint64_t seq     = 0;
-            std::memcpy(&magic, file_buf.data() + off, sizeof(magic));
-            std::memcpy(&plen, file_buf.data() + off + 4, sizeof(plen));
-            std::memcpy(&seq, file_buf.data() + off + 8, sizeof(seq));
+            std::uint32_t magic = 0;
+            std::uint32_t plen  = 0;
+            std::uint64_t seq   = 0;
+            std::memcpy(&magic, buf.data() + rel, sizeof(magic));
+            std::memcpy(&plen, buf.data() + rel + 4, sizeof(plen));
+            std::memcpy(&seq, buf.data() + rel + 8, sizeof(seq));
 
             if (magic != kCommitFrameMagic || plen > kMaxFrameBytes)
             {
-               handle_torn_tail(frame_start, "bad commit frame header");
+               if (!on_bad_tail(frame_start_abs, "bad commit frame header"))
+                  return false;
                break;
             }
             const std::size_t total_frame = kHdrBytes + plen + sizeof(std::uint32_t);
-            if (file_buf.size() - off < total_frame)
+            if (buf.size() - rel < total_frame)
             {
-               handle_torn_tail(frame_start, "truncated commit frame payload");
+               if (!on_bad_tail(frame_start_abs, "truncated commit frame payload"))
+                  return false;
                break;
             }
 
             std::uint32_t stored_crc = 0;
-            std::memcpy(&stored_crc, file_buf.data() + off + kHdrBytes + plen, sizeof(stored_crc));
+            std::memcpy(&stored_crc, buf.data() + rel + kHdrBytes + plen, sizeof(stored_crc));
             const std::uint32_t calc_crc =
-                crc32_ieee(std::span<const std::byte>(file_buf.data() + off, kHdrBytes + plen));
+                crc32_ieee(std::span<const std::byte>(buf.data() + rel, kHdrBytes + plen));
             if (calc_crc != stored_crc)
             {
-               handle_torn_tail(frame_start, "CRC32 mismatch at frame tail");
+               if (!on_bad_tail(frame_start_abs, "CRC32 mismatch at frame tail"))
+                  return false;
                break;
             }
 
             try
             {
-               BinReader           r{std::span<const std::byte>(file_buf.data() + off + kHdrBytes, plen), 0};
+               BinReader           r{std::span<const std::byte>(buf.data() + rel + kHdrBytes, plen), 0};
                const std::uint64_t f_top   = r.read_pod<std::uint64_t>();
                const std::uint64_t f_local = r.read_pod<std::uint64_t>();
                const std::uint32_t ncount  = r.read_pod<std::uint32_t>();
@@ -740,26 +964,30 @@ namespace veritrie
                final_top_pid = f_top;
                final_loc_pid = f_local;
                last_seq      = seq;
-               off += total_frame;
+               rel += total_frame;
+               if (parsed_frames == 0)
+                  first_frame_end = start_off + rel;
+               ++parsed_frames;
             }
             catch (const std::exception& ex)
             {
-               handle_torn_tail(frame_start, ex.what());
+               if (!on_bad_tail(frame_start_abs, ex.what()))
+                  return false;
                break;
             }
          }
 
-         log_offset      = off;
-         log_seq         = last_seq;
-         next_persist_id = max_pid + 1;
-         if (!is_read_only && ::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
-            throw std::runtime_error("lseek(veritrie.log) failed");
+         std::unordered_map<std::uint64_t, PtrAddress>    restored;
+         std::unordered_map<std::uint64_t, std::uint64_t> local_r2p;
+         std::vector<ArtRoot>                             keepalive;
 
-         if (final_top_pid == 0 && final_loc_pid == 0)
-            return;
-
-         std::unordered_map<std::uint64_t, PtrAddress> restored;
-         std::vector<ArtRoot>                          keepalive;
+         auto cleanup_temp = [&]() noexcept
+         {
+            keepalive.clear();
+            while (art.drain_garbage(4096) > 0)
+            {
+            }
+         };
 
          auto materialize_dag = [&](std::uint64_t entry_pid) -> ArtRoot
          {
@@ -847,7 +1075,7 @@ namespace veritrie
                   in.children.reserve(nc);
                   for (std::uint16_t i = 0; i < nc; ++i)
                   {
-                     const auto b   = r.read_u8();
+                     const auto b    = r.read_u8();
                      const auto cpid = r.read_pod<std::uint64_t>();
                      in.children.emplace_back(b, cpid == 0 ? PtrAddress{} : addr_of(cpid));
                   }
@@ -860,16 +1088,57 @@ namespace veritrie
 
                restored[pid] = new_addr;
                keepalive.emplace_back(&sal, new_addr, /*adopt_existing_ref=*/true);
-               runtime_to_persist[runtime_key(sal, new_addr)] = pid;
+               local_r2p[runtime_key(sal, new_addr)] = pid;
             }
 
             return ArtRoot{&sal, restored.at(entry_pid), /*adopt_existing_ref=*/false};
          };
 
-         top_root   = materialize_dag(final_top_pid);
-         local_root = materialize_dag(final_loc_pid);
-         keepalive.clear();
-         art.drain_garbage();
+         ArtRoot rec_top;
+         ArtRoot rec_local;
+         try
+         {
+            rec_top   = materialize_dag(final_top_pid);
+            rec_local = materialize_dag(final_loc_pid);
+         }
+         catch (...)
+         {
+            rec_top.reset();
+            rec_local.reset();
+            cleanup_temp();
+            if (allow_fallback)
+               return false;
+            throw;
+         }
+
+         if (truncate_to.has_value())
+         {
+            if (::ftruncate(log_fd, static_cast<off_t>(*truncate_to)) != 0)
+               throw std::runtime_error("ftruncate(veritrie.log) failed");
+            ::fdatasync(log_fd);
+            log_offset = *truncate_to;
+         }
+         else
+         {
+            log_offset = start_off + rel;
+         }
+
+         log_seq                    = last_seq;
+         next_persist_id            = max_pid + 1;
+         last_checkpoint_offset     = start_off;
+         last_checkpoint_end_offset = (start_off > kLogFileMagic.size() || parsed_frames == 1)
+                                          ? first_frame_end
+                                          : kLogFileMagic.size();
+         recovered_from_offset      = start_off;
+         runtime_to_persist         = std::move(local_r2p);
+         top_root                   = std::move(rec_top);
+         local_root                 = std::move(rec_local);
+         cleanup_temp();
+
+         if (!is_read_only && ::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
+            throw std::runtime_error("lseek(veritrie.log) failed");
+
+         return true;
       }
 
       void collect_unpersisted_dag(
@@ -1046,6 +1315,66 @@ namespace veritrie
             }
          }
          art.drain_garbage(256);
+
+         if (cfg.hot_cache_budget_bytes > 0)
+            sal.demote_to_budget(cfg.hot_cache_budget_bytes);
+
+         if (cfg.auto_compact_bytes > 0 &&
+             log_offset >= last_checkpoint_end_offset + cfg.auto_compact_bytes)
+         {
+            if (log_offset >= 4 * cfg.auto_compact_bytes)
+               compact_locked();
+            else
+               checkpoint_locked();
+         }
+      }
+
+      // Append a self-contained full-DAG frame to veritrie.log and update veritrie.ckpt so
+      // future opens recover in O(|live DAG|) without scanning historical frames.
+      void checkpoint_locked()
+      {
+         if (is_read_only)
+            throw std::runtime_error("Cannot checkpoint ReadOnly VeriTrie store");
+
+         std::vector<std::pair<std::uint64_t, CatalogNode>> nodes;
+         std::unordered_map<std::uint64_t, std::uint64_t>   staged;
+
+         const std::uint64_t saved_next = next_persist_id;
+         try
+         {
+            collect_unpersisted_dag(top_root.address(), /*force_all=*/true, nodes, staged);
+            collect_unpersisted_dag(local_root.address(), /*force_all=*/true, nodes, staged);
+         }
+         catch (...)
+         {
+            next_persist_id = saved_next;
+            throw;
+         }
+
+         auto pid_for = [&](const ArtRoot& r) -> std::uint64_t
+         {
+            if (!r)
+               return 0;
+            return staged.at(runtime_key(sal, r.address()));
+         };
+
+         const std::size_t   ckpt_off  = log_offset;
+         const std::uint64_t top_pid   = pid_for(top_root);
+         const std::uint64_t local_pid = pid_for(local_root);
+         const auto          frame     = encode_commit_frame(++log_seq, top_pid, local_pid, nodes);
+
+         if (::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET) < 0)
+            throw std::runtime_error("lseek(veritrie.log) failed during checkpoint");
+         write_all_fd(log_fd, frame.data(), frame.size());
+         log_offset += frame.size();
+         if (cfg.sync != SyncPolicy::None)
+            ::fdatasync(log_fd);
+
+         runtime_to_persist         = std::move(staged);
+         last_checkpoint_offset     = ckpt_off;
+         last_checkpoint_end_offset = log_offset;
+         write_checkpoint_hint(ckpt_path, static_cast<std::uint64_t>(ckpt_off),
+                               cfg.sync != SyncPolicy::None);
       }
 
       void compact_locked()
@@ -1081,7 +1410,7 @@ namespace veritrie
          const std::uint64_t local_pid = pid_for(local_root);
          const auto          frame     = encode_commit_frame(++log_seq, top_pid, local_pid, nodes);
 
-         const int cfd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+         const int cfd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
          if (cfd < 0)
          {
             next_persist_id = saved_next;
@@ -1106,16 +1435,21 @@ namespace veritrie
          std::filesystem::rename(tmp_path, log_path);
          sync_parent_dir(log_path);
 
-         const int nfd = ::open(log_path.c_str(), O_RDWR, 0644);
+         const int nfd = ::open(log_path.c_str(), O_RDWR | O_CLOEXEC, 0644);
          if (nfd < 0)
             throw std::runtime_error("Failed to reopen compacted veritrie.log");
 
          if (log_fd >= 0)
             ::close(log_fd);
-         log_fd     = nfd;
-         log_offset = kLogFileMagic.size() + frame.size();
+         log_fd                     = nfd;
+         log_offset                 = kLogFileMagic.size() + frame.size();
+         last_checkpoint_offset     = kLogFileMagic.size();
+         last_checkpoint_end_offset = log_offset;
          ::lseek(log_fd, static_cast<off_t>(log_offset), SEEK_SET);
          runtime_to_persist = std::move(staged);
+
+         write_checkpoint_hint(ckpt_path, static_cast<std::uint64_t>(kLogFileMagic.size()),
+                               cfg.sync != SyncPolicy::None);
       }
 
       std::filesystem::path                          requested_dir;
@@ -1125,12 +1459,17 @@ namespace veritrie
       bool                                           is_read_only = false;
       std::filesystem::path                          work_dir;
       std::filesystem::path                          log_path;
+      std::filesystem::path                          ckpt_path;
+      ExclusiveFileLock                              write_lock;
       SegmentAllocator                               sal;
       CowArt                                         art;
-      int                                            log_fd = -1;
-      std::size_t                                    log_offset = 0;
-      std::uint64_t                                  log_seq    = 0;
-      std::uint64_t                                  next_persist_id = 1;
+      int                                            log_fd                     = -1;
+      std::size_t                                    log_offset                 = 0;
+      std::size_t                                    last_checkpoint_offset     = kLogFileMagic.size();
+      std::size_t                                    last_checkpoint_end_offset = kLogFileMagic.size();
+      std::size_t                                    recovered_from_offset      = kLogFileMagic.size();
+      std::uint64_t                                  log_seq                    = 0;
+      std::uint64_t                                  next_persist_id            = 1;
       ArtRoot                                        top_root;
       ArtRoot                                        local_root;
       std::unordered_map<std::uint64_t, std::uint64_t> runtime_to_persist;
@@ -1833,9 +2172,20 @@ namespace veritrie
       return _impl->sal.memory_spans();
    }
 
+   void Store::checkpoint()
+   {
+      std::lock_guard lk{_impl->state_mtx};
+      _impl->checkpoint_locked();
+   }
+
    void Store::compact()
    {
       std::lock_guard lk{_impl->state_mtx};
       _impl->compact_locked();
+   }
+
+   std::size_t Store::last_recovery_offset() const noexcept
+   {
+      return _impl->recovered_from_offset;
    }
 }  // namespace veritrie

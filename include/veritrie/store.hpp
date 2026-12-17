@@ -40,6 +40,8 @@ namespace veritrie
       std::size_t segment_bytes             = 32ull * 1024 * 1024;
       SyncPolicy  sync                      = SyncPolicy::None;
       std::size_t default_delta_quota_bytes = 0;  // 0 = unbounded
+      std::size_t hot_cache_budget_bytes    = 0;  // 0 = unbounded; >0 spills sealed segments to cold file
+      std::size_t auto_compact_bytes        = 0;  // 0 = manual only; >0 checkpoints at threshold, compacts at 4x
    };
 
    struct DeltaQuotaExceeded : public std::runtime_error
@@ -249,7 +251,9 @@ namespace veritrie
       const StoreConfig&           config() const noexcept;
 
       std::vector<std::span<const char>> memory_spans() const;
+      void                               checkpoint();
       void                               compact();
+      std::size_t                        last_recovery_offset() const noexcept;
 
      private:
       explicit Store(std::shared_ptr<Impl> impl) noexcept : _impl(std::move(impl)) {}
