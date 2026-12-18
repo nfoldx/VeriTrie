@@ -298,6 +298,7 @@ namespace veritrie
                               const MerkleDiffProof& proof);
 
       MerkleStats stats() const noexcept { return _stats; }
+      std::size_t cache_size() const noexcept { return _memo.size(); }
       void        clear_cache() noexcept;
 
      private:
