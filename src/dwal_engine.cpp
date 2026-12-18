@@ -568,14 +568,6 @@ namespace veritrie
       return result;
    }
 
-   void DwalEngine::flush_all()
-   {
-      for (std::uint16_t r = 0; r < kMaxRoots; ++r)
-      {
-         flush(r, true);
-      }
-   }
-
    std::optional<std::vector<std::byte>> DwalEngine::get(std::uint16_t              root_id,
                                                          std::span<const std::byte> key,
                                                          ValueTag*                  out_tag) const

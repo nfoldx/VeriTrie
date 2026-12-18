@@ -597,10 +597,4 @@ namespace veritrie
       return _impl->subscribers.size();
    }
 
-   std::uint64_t RealtimeEventBus::latest_seq_id() const
-   {
-      std::lock_guard lock(_impl->mutex);
-      return _impl->next_seq_id - 1;
-   }
-
 }  // namespace veritrie

@@ -91,7 +91,6 @@ namespace veritrie
 
       const DaxExtentSuperblock& superblock() const noexcept { return _sb; }
       const Checksum256&         merkle_root() const noexcept { return _sb.merkle_root; }
-      std::size_t                mapped_bytes() const noexcept { return _size; }
       bool                       is_open() const noexcept { return _base != nullptr; }
 
      private:

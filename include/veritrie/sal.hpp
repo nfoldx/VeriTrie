@@ -186,7 +186,6 @@ namespace veritrie
       std::size_t prune_tail();
 
       void set_fiber_yield_hook(FiberYieldHook hook);
-      void set_mfu_difficulty(std::uint32_t difficulty) noexcept;
 
       // Monotonic slot generation incremented whenever a slot is claimed.
       std::uint64_t slot_generation(PtrAddress addr) const noexcept;

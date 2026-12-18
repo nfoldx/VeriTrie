@@ -84,7 +84,6 @@ namespace veritrie
          }
 
          bool        active() const noexcept { return _active; }
-         std::size_t lane_count() const noexcept { return _lane_count; }
 
          void read_exact(std::uint64_t         file_offset,
                          std::byte*            dst,
@@ -1131,11 +1130,6 @@ namespace veritrie
    {
       std::unique_lock hlk{_impl->hook_mutex};
       _impl->yield_hook = std::move(hook);
-   }
-
-   void SegmentAllocator::set_mfu_difficulty(std::uint32_t difficulty) noexcept
-   {
-      _impl->mfu_difficulty.store(std::max(1u, difficulty), std::memory_order_relaxed);
    }
 
    SalStats SegmentAllocator::stats() const

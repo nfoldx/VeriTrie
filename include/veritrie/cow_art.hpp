@@ -109,9 +109,6 @@ namespace veritrie
       std::optional<ArtRoot> get_subtree(const ArtRoot&             root,
                                          std::span<const std::byte> key) const;
 
-      std::optional<std::vector<ArtRoot>> get_subtrees(const ArtRoot&             root,
-                                                       std::span<const std::byte> key) const;
-
       std::pair<ArtRoot, bool> remove(const ArtRoot& root, std::span<const std::byte> key);
 
       // Ordered cursor operations matching psibase native KV host API:

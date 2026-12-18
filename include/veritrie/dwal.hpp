@@ -76,7 +76,6 @@ namespace veritrie
 
       // Drain frozen RO (and RW if freeze_rw == true) into persistent CowArt in one amortized batch
       ArtRoot flush(std::uint16_t root_id, bool freeze_rw = true);
-      void    flush_all();
 
       // Live merged point & ordered cursor reads across RW -> RO -> CowArt (honoring tombstones)
       std::optional<std::vector<std::byte>> get(std::uint16_t              root_id,

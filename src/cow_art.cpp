@@ -1482,30 +1482,6 @@ namespace veritrie
       return ArtRoot{&_sal, addr, /*adopt_existing_ref=*/false};
    }
 
-   std::optional<std::vector<ArtRoot>> CowArt::get_subtrees(const ArtRoot&             root,
-                                                            std::span<const std::byte> key) const
-   {
-      ValueTag tag   = ValueTag::Bytes;
-      auto     bytes = get(root, key, &tag);
-      if (!bytes || tag != ValueTag::Subtree)
-         return std::nullopt;
-      if (bytes->size() % sizeof(std::uint32_t) != 0)
-         throw std::runtime_error("Invalid subtree value size");
-      const std::size_t    n = bytes->size() / sizeof(std::uint32_t);
-      std::vector<ArtRoot> out;
-      out.reserve(n);
-      for (std::size_t i = 0; i < n; ++i)
-      {
-         std::uint32_t raw = 0;
-         std::memcpy(&raw, bytes->data() + i * sizeof(std::uint32_t), sizeof(raw));
-         if (raw == 0)
-            out.emplace_back();
-         else
-            out.emplace_back(&_sal, PtrAddress{raw}, /*adopt_existing_ref=*/false);
-      }
-      return out;
-   }
-
    std::pair<ArtRoot, bool> CowArt::remove(const ArtRoot& root, std::span<const std::byte> key)
    {
       auto [next_addr, removed] = remove_rec(_sal, root.address(), 0, key);

@@ -71,7 +71,6 @@ namespace veritrie
 
       NodeExecutionMode                    mode() const noexcept;
       std::uint64_t                        commit_count() const noexcept;
-      std::optional<CheckpointRecord>      latest_checkpoint() const;
       const std::vector<CheckpointRecord>& checkpoints() const noexcept;
       DwalRootStats                        stats() const;
 

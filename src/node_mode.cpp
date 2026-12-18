@@ -229,13 +229,6 @@ namespace veritrie
       return _impl->commits;
    }
 
-   std::optional<CheckpointRecord> ModeRuntime::latest_checkpoint() const
-   {
-      if (_impl->checkpoints.empty())
-         return std::nullopt;
-      return _impl->checkpoints.back();
-   }
-
    const std::vector<CheckpointRecord>& ModeRuntime::checkpoints() const noexcept
    {
       return _impl->checkpoints;

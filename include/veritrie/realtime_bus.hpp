@@ -132,7 +132,6 @@ namespace veritrie
       std::vector<TableChangeEvent> poll_since(const SubscriptionFilter& filter) const;
 
       std::size_t   subscriber_count() const;
-      std::uint64_t latest_seq_id() const;
 
      private:
       struct Impl;
