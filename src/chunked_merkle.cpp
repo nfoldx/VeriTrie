@@ -5,6 +5,9 @@
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define VERITRIE_HAS_X86_AVX2_TARGET 1
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define VERITRIE_HAS_ARM64_NEON_TARGET 1
 #endif
 
 #include <algorithm>
@@ -288,6 +291,139 @@ namespace veritrie
          }();
          return ok;
       }
+#elif defined(VERITRIE_HAS_ARM64_NEON_TARGET)
+      constexpr std::uint32_t kNeonSha256K[64] = {
+          0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+          0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+          0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+          0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+          0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+          0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+          0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+          0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+      };
+
+      template <int N>
+      inline uint32x4_t rotr_neon(uint32x4_t x) noexcept
+      {
+         return vorrq_u32(vshrq_n_u32(x, N), vshlq_n_u32(x, 32 - N));
+      }
+
+      inline uint32x4_t bswap32_neon(uint32x4_t x) noexcept
+      {
+         return vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(x)));
+      }
+
+      inline void compress_block_neon(uint32x4_t                             state[8],
+                                      const std::array<const std::byte*, 4>& blk_ptrs) noexcept
+      {
+         uint32x4_t W[64];
+         alignas(16) std::uint32_t lane_words[4];
+         for (int t = 0; t < 16; ++t)
+         {
+            for (int l = 0; l < 4; ++l)
+               std::memcpy(&lane_words[l], blk_ptrs[l] + t * 4, 4);
+            W[t] = bswap32_neon(vld1q_u32(lane_words));
+         }
+         for (int t = 16; t < 64; ++t)
+         {
+            const uint32x4_t w15 = W[t - 15];
+            const uint32x4_t w2  = W[t - 2];
+            const uint32x4_t s0  = veorq_u32(
+                veorq_u32(rotr_neon<7>(w15), rotr_neon<18>(w15)), vshrq_n_u32(w15, 3));
+            const uint32x4_t s1  = veorq_u32(
+                veorq_u32(rotr_neon<17>(w2), rotr_neon<19>(w2)), vshrq_n_u32(w2, 10));
+            W[t] = vaddq_u32(vaddq_u32(W[t - 16], s0), vaddq_u32(W[t - 7], s1));
+         }
+
+         uint32x4_t a = state[0], b = state[1], c = state[2], d = state[3];
+         uint32x4_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+         for (int t = 0; t < 64; ++t)
+         {
+            const uint32x4_t S1 = veorq_u32(
+                veorq_u32(rotr_neon<6>(e), rotr_neon<11>(e)), rotr_neon<25>(e));
+            const uint32x4_t ch = vbslq_u32(e, f, g);
+            const uint32x4_t kv = vdupq_n_u32(kNeonSha256K[t]);
+            const uint32x4_t temp1 =
+                vaddq_u32(vaddq_u32(h, S1), vaddq_u32(ch, vaddq_u32(kv, W[t])));
+            const uint32x4_t S0 = veorq_u32(
+                veorq_u32(rotr_neon<2>(a), rotr_neon<13>(a)), rotr_neon<22>(a));
+            const uint32x4_t maj = veorq_u32(
+                veorq_u32(vandq_u32(a, b), vandq_u32(a, c)), vandq_u32(b, c));
+            const uint32x4_t temp2 = vaddq_u32(S0, maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = vaddq_u32(d, temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = vaddq_u32(temp1, temp2);
+         }
+
+         state[0] = vaddq_u32(state[0], a);
+         state[1] = vaddq_u32(state[1], b);
+         state[2] = vaddq_u32(state[2], c);
+         state[3] = vaddq_u32(state[3], d);
+         state[4] = vaddq_u32(state[4], e);
+         state[5] = vaddq_u32(state[5], f);
+         state[6] = vaddq_u32(state[6], g);
+         state[7] = vaddq_u32(state[7], h);
+      }
+
+      inline void sha256_x4_neon(const std::array<const std::byte*, 4>& ptrs,
+                                 std::size_t                            len,
+                                 std::array<Checksum256, 4>&            outs) noexcept
+      {
+         uint32x4_t state[8] = {
+             vdupq_n_u32(0x6a09e667u), vdupq_n_u32(0xbb67ae85u),
+             vdupq_n_u32(0x3c6ef372u), vdupq_n_u32(0xa54ff53au),
+             vdupq_n_u32(0x510e527fu), vdupq_n_u32(0x9b05688cu),
+             vdupq_n_u32(0x1f83d9abu), vdupq_n_u32(0x5be0cd19u),
+         };
+
+         const std::size_t full_blocks = len / 64;
+         for (std::size_t blk = 0; blk < full_blocks; ++blk)
+         {
+            std::array<const std::byte*, 4> bptrs{};
+            const std::size_t               off = blk * 64;
+            for (int l = 0; l < 4; ++l)
+               bptrs[l] = ptrs[l] + off;
+            compress_block_neon(state, bptrs);
+         }
+
+         const std::size_t   rem         = len - full_blocks * 64;
+         const std::size_t   tail_blocks = (rem + 1 + 8 <= 64) ? 1 : 2;
+         const std::uint64_t bit_len     = static_cast<std::uint64_t>(len) * 8ull;
+         alignas(16) std::byte tail[4][128]{};
+         for (int l = 0; l < 4; ++l)
+         {
+            if (rem > 0)
+               std::memcpy(tail[l], ptrs[l] + full_blocks * 64, rem);
+            tail[l][rem]              = std::byte{0x80};
+            const std::size_t len_off = tail_blocks * 64 - 8;
+            for (int b = 0; b < 8; ++b)
+               tail[l][len_off + b] = static_cast<std::byte>((bit_len >> ((7 - b) * 8)) & 0xFFu);
+         }
+         for (std::size_t tb = 0; tb < tail_blocks; ++tb)
+         {
+            std::array<const std::byte*, 4> bptrs{};
+            for (int l = 0; l < 4; ++l)
+               bptrs[l] = tail[l] + tb * 64;
+            compress_block_neon(state, bptrs);
+         }
+
+         alignas(16) std::uint32_t out_words[8][4]{};
+         for (int j = 0; j < 8; ++j)
+            vst1q_u32(out_words[j], bswap32_neon(state[j]));
+         for (int l = 0; l < 4; ++l)
+         {
+            for (int j = 0; j < 8; ++j)
+               std::memcpy(outs[l].data() + j * 4, &out_words[j][l], 4);
+         }
+      }
 #endif
 
       class ChunkWorkerPool
@@ -455,13 +591,17 @@ namespace veritrie
          std::vector<Checksum256> leaf_hashes(num_chunks);
 
          const std::size_t full_chunks = payload.size() / safe_chunk;
-         const std::size_t simd_groups =
 #ifdef VERITRIE_HAS_X86_AVX2_TARGET
-             runtime_supports_avx2() ? (full_chunks / 8) : 0;
+         constexpr std::size_t kSimdLanes = 8;
+         const std::size_t     simd_groups = runtime_supports_avx2() ? (full_chunks / kSimdLanes) : 0;
+#elif defined(VERITRIE_HAS_ARM64_NEON_TARGET)
+         constexpr std::size_t kSimdLanes  = 4;
+         const std::size_t     simd_groups = full_chunks / kSimdLanes;
 #else
-             0;
+         constexpr std::size_t kSimdLanes  = 1;
+         const std::size_t     simd_groups = 0;
 #endif
-         const std::size_t simd_covered = simd_groups * 8;
+         const std::size_t simd_covered = simd_groups * kSimdLanes;
          const std::size_t rem_chunks   = num_chunks - simd_covered;
          const std::size_t total_tasks  = simd_groups + rem_chunks;
          const std::size_t threads      = std::max<std::size_t>(1, worker_threads);
@@ -478,6 +618,18 @@ namespace veritrie
                std::array<Checksum256, 8> raws{};
                sha256_x8_avx2(ptrs, safe_chunk, raws);
                for (std::size_t l = 0; l < 8; ++l)
+               {
+                  const std::size_t cidx = base_idx + l;
+                  leaf_hashes[cidx]      = seal_chunk_leaf(cidx, safe_chunk, raws[l]);
+               }
+#elif defined(VERITRIE_HAS_ARM64_NEON_TARGET)
+               const std::size_t               base_idx = task_idx * 4;
+               std::array<const std::byte*, 4> ptrs{};
+               for (int l = 0; l < 4; ++l)
+                  ptrs[l] = payload.data() + (base_idx + static_cast<std::size_t>(l)) * safe_chunk;
+               std::array<Checksum256, 4> raws{};
+               sha256_x4_neon(ptrs, safe_chunk, raws);
+               for (std::size_t l = 0; l < 4; ++l)
                {
                   const std::size_t cidx = base_idx + l;
                   leaf_hashes[cidx]      = seal_chunk_leaf(cidx, safe_chunk, raws[l]);

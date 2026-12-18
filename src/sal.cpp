@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
@@ -28,16 +29,41 @@ namespace veritrie
          return (n + alignment - 1) & ~(alignment - 1);
       }
 
-      // Raw Linux io_uring async file reader sharded across 16 striped ring lanes so
-      // concurrent cold segment reads never queue behind a single global submission mutex,
+      // Raw Linux io_uring async file reader sharded across rlimit-bounded striped ring lanes
+      // (up to 16) so concurrent cold segment reads never queue behind a single submission mutex,
       // with transparent lock-free POSIX pread fallback under contention or seccomp blocks.
       class AsyncColdReader
       {
         public:
          static constexpr std::size_t kColdRingLanes = 16;
 
+         static std::size_t compute_lane_budget() noexcept
+         {
+            std::size_t budget = kColdRingLanes;
+            const auto  hw     = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            if (hw > 0)
+               budget = std::min<std::size_t>(budget, std::max<std::size_t>(4, hw * 2));
+
+            struct rlimit rl{};
+            if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+            {
+               // Keep generous FD headroom for sockets, WALs, and segments.
+               const std::size_t fd_cap = rl.rlim_cur > 128 ? static_cast<std::size_t>((rl.rlim_cur - 128) / 8) : 1u;
+               budget = std::min(budget, std::max<std::size_t>(1, fd_cap));
+            }
+            if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+            {
+               // Budget ~64 KiB locked memory headroom per 8-entry io_uring lane.
+               const std::size_t lock_cap = static_cast<std::size_t>(rl.rlim_cur / (64u * 1024u));
+               budget = std::min(budget, std::max<std::size_t>(1, lock_cap));
+            }
+            return std::clamp<std::size_t>(budget, 1, kColdRingLanes);
+         }
+
          AsyncColdReader(int cold_fd, bool enable_uring)
-             : _cold_fd(cold_fd), _enable_uring(enable_uring)
+             : _cold_fd(cold_fd),
+               _enable_uring(enable_uring),
+               _lane_count(compute_lane_budget())
          {
             if (!_enable_uring || _cold_fd < 0)
                return;
@@ -50,14 +76,15 @@ namespace veritrie
 
          ~AsyncColdReader()
          {
-            for (auto& lane : _lanes)
+            for (std::size_t i = 0; i < _lane_count; ++i)
             {
-               std::lock_guard lk{lane.mtx};
-               lane.teardown();
+               std::lock_guard lk{_lanes[i].mtx};
+               _lanes[i].teardown();
             }
          }
 
-         bool active() const noexcept { return _active; }
+         bool        active() const noexcept { return _active; }
+         std::size_t lane_count() const noexcept { return _lane_count; }
 
          void read_exact(std::uint64_t         file_offset,
                          std::byte*            dst,
@@ -77,12 +104,13 @@ namespace veritrie
             if (_active && _enable_uring)
             {
                static std::atomic<std::size_t> next_home_lane{0};
-               thread_local const std::size_t  home_lane =
-                   next_home_lane.fetch_add(1, std::memory_order_relaxed) % kColdRingLanes;
+               thread_local const std::size_t  thread_slot =
+                   next_home_lane.fetch_add(1, std::memory_order_relaxed);
+               const std::size_t home_lane = thread_slot % _lane_count;
 
-               for (std::size_t step = 0; step < kColdRingLanes; ++step)
+               for (std::size_t step = 0; step < _lane_count; ++step)
                {
-                  auto&            lane = _lanes[(home_lane + step) % kColdRingLanes];
+                  auto&            lane = _lanes[(home_lane + step) % _lane_count];
                   std::unique_lock lk{lane.mtx, std::try_to_lock};
                   if (!lk.owns_lock())
                      continue;
@@ -270,6 +298,7 @@ namespace veritrie
 
          int                                         _cold_fd      = -1;
          bool                                        _enable_uring = false;
+         std::size_t                                 _lane_count   = 1;
          bool                                        _active       = false;
          std::array<ColdRingLane, kColdRingLanes>    _lanes{};
       };
