@@ -32,7 +32,10 @@ namespace veritrie
       using detail::DecodedLeaf;
       using detail::decode_inner;
       using detail::decode_leaf;
+      using detail::alloc_inner_node;
+      using detail::alloc_leaf_retaining_subtrees;
       using detail::encode_inner;
+      using detail::retain_inner_children;
       using detail::encode_leaf;
       using detail::for_each_subtree_addr;
       using detail::key_successor;
@@ -316,36 +319,6 @@ namespace veritrie
       {
          std::vector<std::byte> encoded;
       };
-
-      void retain_inner_children(SegmentAllocator& sal, const DecodedInner& in)
-      {
-         for (const auto& [_, caddr] : in.children)
-         {
-            if (caddr)
-               sal.retain(caddr, 1);
-         }
-      }
-
-      PtrAddress alloc_leaf_retaining_subtrees_local(SegmentAllocator&           sal,
-                                                     const std::vector<KvEntry>& entries)
-      {
-         for (const auto& e : entries)
-         {
-            if (e.tag == ValueTag::Subtree)
-               for_each_subtree_addr(e.value, [&](PtrAddress sub) { sal.retain(sub, 1); });
-         }
-         auto encoded = encode_leaf(entries);
-         return sal.allocate(encoded, ObjectKind::BTreeLeaf);
-      }
-
-      PtrAddress alloc_inner_local(SegmentAllocator& sal, const DecodedInner& in)
-      {
-         if (in.has_terminal && in.terminal_tag == ValueTag::Subtree)
-            for_each_subtree_addr(in.terminal_val, [&](PtrAddress sub) { sal.retain(sub, 1); });
-         retain_inner_children(sal, in);
-         auto encoded = encode_inner(in);
-         return sal.allocate(encoded, ObjectKind::ArtInner);
-      }
 
       void encode_value_slots_for_persist(BinWriter&                                         w,
                                           ValueTag                                           tag,
@@ -1154,7 +1127,7 @@ namespace veritrie
                          .tag   = tag,
                      });
                   }
-                  new_addr = alloc_leaf_retaining_subtrees_local(sal, entries);
+                  new_addr = alloc_leaf_retaining_subtrees(sal, entries);
                }
                else if (kind == kKindInner)
                {
@@ -1174,7 +1147,8 @@ namespace veritrie
                      const auto cpid = r.read_pod<std::uint64_t>();
                      in.children.emplace_back(b, cpid == 0 ? PtrAddress{} : addr_of(cpid));
                   }
-                  new_addr = alloc_inner_local(sal, in);
+                  retain_inner_children(sal, in);
+                  new_addr = alloc_inner_node(sal, in, true);
                }
                else
                {
@@ -2327,7 +2301,7 @@ namespace veritrie
                DecodedLeaf leaf = decode_leaf(f.payload);
                for (auto& e : leaf.entries)
                   e.value = remap_val(e.tag, std::move(e.value));
-               dst_addr = alloc_leaf_retaining_subtrees_local(cloned->_impl->sal, leaf.entries);
+               dst_addr = alloc_leaf_retaining_subtrees(cloned->_impl->sal, leaf.entries);
             }
             else
             {
@@ -2336,7 +2310,8 @@ namespace veritrie
                   in.terminal_val = remap_val(in.terminal_tag, std::move(in.terminal_val));
                for (auto& [_, caddr] : in.children)
                   caddr = copied.at(caddr.value);
-               dst_addr = alloc_inner_local(cloned->_impl->sal, in);
+               retain_inner_children(cloned->_impl->sal, in);
+               dst_addr = alloc_inner_node(cloned->_impl->sal, in, true);
             }
 
             copied[f.addr.value] = dst_addr;

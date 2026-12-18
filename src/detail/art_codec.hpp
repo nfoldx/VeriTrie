@@ -237,4 +237,40 @@ namespace veritrie::detail
       }
       return buf;
    }
+
+   inline void retain_inner_children(SegmentAllocator& sal, const DecodedInner& in)
+   {
+      for (const auto& [_, caddr] : in.children)
+      {
+         if (caddr)
+            sal.retain(caddr, 1);
+      }
+   }
+
+   inline PtrAddress alloc_leaf_retaining_subtrees(SegmentAllocator&           sal,
+                                                   const std::vector<KvEntry>& entries,
+                                                   PtrAddress                  hint = {})
+   {
+      for (const auto& e : entries)
+      {
+         if (e.tag == ValueTag::Subtree)
+            for_each_subtree_addr(e.value, [&](PtrAddress sub) { sal.retain(sub, 1); });
+      }
+      auto encoded = encode_leaf(entries);
+      return sal.allocate(encoded, ObjectKind::BTreeLeaf, hint);
+   }
+
+   // Assumes children in `in.children` ALREADY hold the exact ref owned by this new node,
+   // and retains `terminal_val` iff `in.has_terminal && in.terminal_tag == ValueTag::Subtree`
+   // when `retain_terminal_subtree` is true.
+   inline PtrAddress alloc_inner_node(SegmentAllocator&   sal,
+                                      const DecodedInner& in,
+                                      bool                retain_terminal_subtree,
+                                      PtrAddress          hint = {})
+   {
+      if (retain_terminal_subtree && in.has_terminal && in.terminal_tag == ValueTag::Subtree)
+         for_each_subtree_addr(in.terminal_val, [&](PtrAddress sub) { sal.retain(sub, 1); });
+      auto encoded = encode_inner(in);
+      return sal.allocate(encoded, ObjectKind::ArtInner, hint);
+   }
 }  // namespace veritrie::detail
