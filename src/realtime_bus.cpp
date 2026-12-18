@@ -2,6 +2,7 @@
 #include <veritrie/live_sql.hpp>
 
 #include "detail/bytes.hpp"
+#include "detail/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +15,7 @@ namespace veritrie
 {
    namespace
    {
+      using detail::json_escape;
       bool is_valid_slug_char(char c, bool allow_underscore) noexcept
       {
          const auto uc = static_cast<unsigned char>(c);
@@ -99,47 +101,6 @@ namespace veritrie
                continue;
             }
             out.push_back(input[i]);
-         }
-         return out;
-      }
-
-      std::string json_escape(std::string_view s)
-      {
-         std::string out;
-         out.reserve(s.size() + 8);
-         for (char c : s)
-         {
-            switch (c)
-            {
-               case '"':
-                  out += "\\\"";
-                  break;
-               case '\\':
-                  out += "\\\\";
-                  break;
-               case '\n':
-                  out += "\\n";
-                  break;
-               case '\r':
-                  out += "\\r";
-                  break;
-               case '\t':
-                  out += "\\t";
-                  break;
-               default:
-                  if (static_cast<unsigned char>(c) < 0x20)
-                  {
-                     static constexpr char kHex[] = "0123456789abcdef";
-                     out += "\\u00";
-                     out.push_back(kHex[(static_cast<unsigned char>(c) >> 4) & 0x0f]);
-                     out.push_back(kHex[static_cast<unsigned char>(c) & 0x0f]);
-                  }
-                  else
-                  {
-                     out.push_back(c);
-                  }
-                  break;
-            }
          }
          return out;
       }

@@ -1,6 +1,8 @@
 #include <veritrie/detail/temp_dir.hpp>
 #include <veritrie/proof.hpp>
 
+#include "detail/json.hpp"
+
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -10,10 +12,8 @@
 
 namespace veritrie
 {
-   namespace
-   {
-      constexpr char kHex[] = "0123456789abcdef";
-   }
+   using detail::append_json_string;
+   using detail::kHex;
 
    std::string bytes_to_hex(std::span<const std::byte> data)
    {
@@ -74,45 +74,6 @@ namespace veritrie
 
    namespace
    {
-      void append_json_string(std::string& out, std::string_view s)
-      {
-         out.push_back('"');
-         for (unsigned char c : s)
-         {
-            switch (c)
-            {
-               case '"':
-                  out += "\\\"";
-                  break;
-               case '\\':
-                  out += "\\\\";
-                  break;
-               case '\n':
-                  out += "\\n";
-                  break;
-               case '\r':
-                  out += "\\r";
-                  break;
-               case '\t':
-                  out += "\\t";
-                  break;
-               default:
-                  if (c < 0x20)
-                  {
-                     out += "\\u00";
-                     out.push_back(kHex[c >> 4]);
-                     out.push_back(kHex[c & 0x0Fu]);
-                  }
-                  else
-                  {
-                     out.push_back(static_cast<char>(c));
-                  }
-                  break;
-            }
-         }
-         out.push_back('"');
-      }
-
       class MiniJsonParser
       {
         public:
