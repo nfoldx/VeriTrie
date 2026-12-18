@@ -1,6 +1,7 @@
 #include <veritrie/dax_extent.hpp>
 
 #include "detail/bytes.hpp"
+#include "detail/io_crc.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -21,6 +22,9 @@ namespace veritrie
 {
    namespace
    {
+      using detail::crc32_ieee;
+      using detail::write_all_fd;
+
       struct BlockIndexEntry
       {
          std::uint64_t data_off      = 0;
@@ -30,51 +34,6 @@ namespace veritrie
          std::uint32_t first_key_len = 0;
       };
       static_assert(sizeof(BlockIndexEntry) == 24);
-
-      const std::array<std::uint32_t, 256>& make_crc32_table() noexcept
-      {
-         static const std::array<std::uint32_t, 256> table = []()
-         {
-            std::array<std::uint32_t, 256> t{};
-            for (std::uint32_t i = 0; i < 256; ++i)
-            {
-               std::uint32_t c = i;
-               for (int b = 0; b < 8; ++b)
-                  c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-               t[i] = c;
-            }
-            return t;
-         }();
-         return table;
-      }
-
-      std::uint32_t crc32_ieee(const void* data, std::size_t len, std::uint32_t seed = 0) noexcept
-      {
-         const auto&       t   = make_crc32_table();
-         const auto*       p   = static_cast<const std::uint8_t*>(data);
-         std::uint32_t     crc = seed ^ 0xFFFFFFFFu;
-         for (std::size_t i = 0; i < len; ++i)
-            crc = t[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
-         return crc ^ 0xFFFFFFFFu;
-      }
-
-      void write_all_fd(int fd, const void* buf, std::size_t n)
-      {
-         const auto* p = static_cast<const std::byte*>(buf);
-         std::size_t off = 0;
-         while (off < n)
-         {
-            const ssize_t w = ::write(fd, p + off, n - off);
-            if (w < 0)
-            {
-               if (errno == EINTR)
-                  continue;
-               throw std::runtime_error("DAX extent write failed: " +
-                                        std::string(std::strerror(errno)));
-            }
-            off += static_cast<std::size_t>(w);
-         }
-      }
 
       std::uint32_t compute_superblock_crc(const DaxExtentSuperblock& sb_in) noexcept
       {

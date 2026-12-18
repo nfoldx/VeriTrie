@@ -1,6 +1,7 @@
 #include <veritrie/dwal.hpp>
 
 #include "detail/bytes.hpp"
+#include "detail/io_crc.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,37 +23,12 @@ namespace veritrie
    namespace
    {
       using detail::ByteLess;
+      using detail::crc32_ieee;
       using detail::key_successor;
       using detail::lex_compare;
       using detail::prefix_successor;
       using detail::starts_with;
-
-      // Standard IEEE 802.3 CRC32 lookup table for fast WAL frame integrity
-      constexpr std::array<std::uint32_t, 256> make_crc32_table() noexcept
-      {
-         std::array<std::uint32_t, 256> tbl{};
-         for (std::uint32_t i = 0; i < 256; ++i)
-         {
-            std::uint32_t c = i;
-            for (int bit = 0; bit < 8; ++bit)
-               c = (c >> 1) ^ (0xEDB88320u & -(c & 1u));
-            tbl[i] = c;
-         }
-         return tbl;
-      }
-
-      inline constexpr auto kCrc32Table = make_crc32_table();
-
-      std::uint32_t crc32_ieee(std::span<const std::byte> data) noexcept
-      {
-         std::uint32_t crc = 0xFFFFFFFFu;
-         for (std::byte b : data)
-         {
-            const auto idx = static_cast<std::uint8_t>((crc ^ std::to_integer<std::uint8_t>(b)) & 0xFFu);
-            crc            = (crc >> 8) ^ kCrc32Table[idx];
-         }
-         return ~crc;
-      }
+      using detail::write_all_fd;
 
       enum class WalOp : std::uint8_t
       {
@@ -62,24 +38,6 @@ namespace veritrie
       };
 
       constexpr std::uint32_t kWalFrameMagic = 0x4C41574Du;  // "MWAL"
-
-      void write_all_fd(int fd, const void* buf, std::size_t len)
-      {
-         const auto* p   = static_cast<const std::uint8_t*>(buf);
-         std::size_t rem = len;
-         while (rem > 0)
-         {
-            ssize_t w = ::write(fd, p, rem);
-            if (w < 0)
-            {
-               if (errno == EINTR)
-                  continue;
-               throw std::runtime_error("DWAL write failed");
-            }
-            p += static_cast<std::size_t>(w);
-            rem -= static_cast<std::size_t>(w);
-         }
-      }
 
       struct OverlayValue
       {

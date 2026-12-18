@@ -1,6 +1,8 @@
 #include <veritrie/realtime_bus.hpp>
 #include <veritrie/live_sql.hpp>
 
+#include "detail/bytes.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -142,38 +144,6 @@ namespace veritrie
          return out;
       }
 
-      int compare_bytes(std::span<const std::byte> a, std::span<const std::byte> b) noexcept
-      {
-         const std::size_t n = std::min(a.size(), b.size());
-         for (std::size_t i = 0; i < n; ++i)
-         {
-            const auto ba = static_cast<unsigned char>(a[i]);
-            const auto bb = static_cast<unsigned char>(b[i]);
-            if (ba != bb)
-               return ba < bb ? -1 : 1;
-         }
-         if (a.size() == b.size())
-            return 0;
-         return a.size() < b.size() ? -1 : 1;
-      }
-
-      // Computes exclusive upper bound for a byte prefix (empty vector denotes +infinity).
-      std::vector<std::byte> prefix_upper_bound(std::span<const std::byte> prefix)
-      {
-         std::vector<std::byte> upper(prefix.begin(), prefix.end());
-         while (!upper.empty())
-         {
-            auto v = static_cast<unsigned char>(upper.back());
-            if (v < 0xff)
-            {
-               upper.back() = static_cast<std::byte>(v + 1);
-               return upper;
-            }
-            upper.pop_back();
-         }
-         return {};  // +infinity
-      }
-
       bool changeset_matches_prefix(const ChangeSet&           changes,
                                     std::span<const std::byte> prefix) noexcept
       {
@@ -223,12 +193,12 @@ namespace veritrie
          return true;
 
       // Range is [range.lower, range.upper) (empty upper = +inf).
-      // Prefix interval is [prefix, prefix_upper) (empty prefix_upper = +inf).
-      if (!range.upper.empty() && compare_bytes(range.upper, prefix) <= 0)
+      // Prefix interval is [prefix, prefix_successor) (empty prefix_successor = +inf).
+      if (!range.upper.empty() && detail::lex_compare(range.upper, prefix) <= 0)
          return false;
 
-      auto p_upper = prefix_upper_bound(prefix);
-      if (!p_upper.empty() && compare_bytes(range.lower, p_upper) >= 0)
+      auto p_upper = detail::prefix_successor(prefix);
+      if (!p_upper.empty() && detail::lex_compare(range.lower, p_upper) >= 0)
          return false;
 
       return true;

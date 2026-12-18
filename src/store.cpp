@@ -2,6 +2,7 @@
 
 #include "detail/art_codec.hpp"
 #include "detail/bytes.hpp"
+#include "detail/io_crc.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ namespace veritrie
 {
    namespace
    {
+      using detail::crc32_ieee;
       using detail::DecodedInner;
       using detail::DecodedLeaf;
       using detail::decode_inner;
@@ -37,6 +39,7 @@ namespace veritrie
       using detail::lex_compare;
       using detail::prefix_successor;
       using detail::starts_with;
+      using detail::write_all_fd;
 
       constexpr std::array<std::byte, 8> kLogFileMagic = {
           std::byte{'V'}, std::byte{'T'}, std::byte{'L'}, std::byte{'O'},
@@ -49,33 +52,6 @@ namespace veritrie
       constexpr std::uint32_t kMaxFrameBytes    = 512u * 1024u * 1024u;
       constexpr std::uint8_t  kKindLeaf         = 1;
       constexpr std::uint8_t  kKindInner        = 2;
-
-      constexpr std::array<std::uint32_t, 256> make_crc32_table() noexcept
-      {
-         std::array<std::uint32_t, 256> tbl{};
-         for (std::uint32_t i = 0; i < 256; ++i)
-         {
-            std::uint32_t c = i;
-            for (int bit = 0; bit < 8; ++bit)
-               c = (c >> 1) ^ (0xEDB88320u & -(c & 1u));
-            tbl[i] = c;
-         }
-         return tbl;
-      }
-
-      inline constexpr auto kCrc32Table = make_crc32_table();
-
-      std::uint32_t crc32_ieee(std::span<const std::byte> data) noexcept
-      {
-         std::uint32_t crc = 0xFFFFFFFFu;
-         for (std::byte b : data)
-         {
-            const auto idx =
-                static_cast<std::uint8_t>((crc ^ std::to_integer<std::uint8_t>(b)) & 0xFFu);
-            crc = (crc >> 8) ^ kCrc32Table[idx];
-         }
-         return ~crc;
-      }
 
       std::span<const std::byte> to_bytes(std::span<const char> s) noexcept
       {
@@ -136,24 +112,6 @@ namespace veritrie
                        "-" + std::to_string(id));
          std::filesystem::create_directories(out);
          return out;
-      }
-
-      void write_all_fd(int fd, const void* buf, std::size_t len)
-      {
-         const auto* p   = static_cast<const std::uint8_t*>(buf);
-         std::size_t rem = len;
-         while (rem > 0)
-         {
-            const ssize_t w = ::write(fd, p, rem);
-            if (w < 0)
-            {
-               if (errno == EINTR)
-                  continue;
-               throw std::runtime_error("veritrie.log write failed");
-            }
-            p += static_cast<std::size_t>(w);
-            rem -= static_cast<std::size_t>(w);
-         }
       }
 
       void sync_parent_dir(const std::filesystem::path& file_path)
