@@ -3,6 +3,10 @@
 /build-*
 /target
 Cargo.lock
+/fuzz/target
+/fuzz/Cargo.lock
+/fuzz/artifacts
+/fuzz/corpus
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
