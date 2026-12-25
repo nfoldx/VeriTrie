@@ -1,0 +1,19 @@
+[package]
+name = "veritrie"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Verifiable COW-ART storage engine with SAL/DWAL, ExitCritical pinning, and veritrie.{state,range,diff}_proof.v1"
+
+[dependencies]
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+veripack = { path = "../veripack/rust/veripack", optional = true }
+
+[features]
+default = ["veripack"]
+veripack = ["dep:veripack"]
+
+[[bin]]
+name = "veritrie-proof-tool"
+path = "src/bin/veritrie_proof_tool.rs"

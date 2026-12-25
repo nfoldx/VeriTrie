@@ -1,0 +1,29 @@
+//! `nfoldx/veritrie` — Rust-native verifiable Copy-on-Write Adaptive Radix Tree
+//! storage engine with Segment Append Log (SAL + `segments.cold`), Durable WAL
+//! group commit (DWAL), `DaxExtentView`, `PinnedStatePool` (`ExitCritical` lane),
+//! and cryptographic `veritrie.{state,range,diff}_proof.v1` proofs.
+
+pub mod cow_art;
+pub mod dax_extent;
+pub mod dwal;
+pub mod merkle;
+pub mod pinned_handle;
+pub mod proof_json;
+pub mod sal;
+
+pub use cow_art::{ArtRoot, CowArt, EntryValue, ValueTag};
+pub use dax_extent::DaxExtentView;
+pub use dwal::{DwalConfig, DwalEngine, DwalOp, DwalRecord};
+pub use merkle::{
+    AnchoredDiffProof, AnchoredMerkleProof, AnchoredRangeProof, BlockHeaderAnchor, Checksum256,
+    DiffMutation, DiffOp, DiffProof, DiffProofChild, DiffProofNode, DiffProofNodeKind, MerkleProof,
+    MerkleProofStep, MerkleSibling, Merkleizer, RangeProof, RangeProofEntry, RangeProofNode,
+    DIFF_PROOF_VERSION, DOMAIN_TAG_ENTRY, DOMAIN_TAG_ROOT_ENVELOPE, DOMAIN_TAG_SPLIT_CORE,
+    PROOF_VERSION, RANGE_PROOF_VERSION,
+};
+pub use pinned_handle::{PinLane, PinnedHandle, PinnedStatePool};
+pub use proof_json::{
+    anchored_diff_proof_to_json, anchored_proof_to_json, anchored_range_proof_to_json,
+    bytes_to_hex, checksum_to_hex, hex_to_bytes, hex_to_checksum,
+};
+pub use sal::{ColdTierStats, SalConfig, SegmentAddress, SegmentAllocator};
