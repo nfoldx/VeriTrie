@@ -1,6 +1,32 @@
-# VeriTrie (`libraries/veritrie`)
+# VeriTrie (`nfoldx/veritrie`)
 
-**VeriTrie** is Muabase's hermetic, ordered, copy-on-write verifiable storage engine built from four composable layers:
+**VeriTrie** is `nfoldx`'s Zone 1 hermetic, ordered, copy-on-write verifiable storage engine with a **Rust-native crate** (`Cargo.toml`, `src/`, `fuzz/`, `examples/`) and bit-for-bit cryptographic parity with the C++20 reference implementation (`include/`, `src/*.cpp`, `test/`).
+
+## Rust-Native Crate (`nfoldx/veritrie`)
+
+- **Core Modules (`src/`):**
+  - `cow_art.rs` — Copy-on-Write persistent `CowArt` / `ArtRoot` with subtree references and `VeriPack` leaf helpers (`upsert_veripack` / `get_veripack`).
+  - `sal.rs` — Append-only `SegmentAllocator` with `segments.cold` spillover and **all `unsafe` primitives isolated in `sal::raw`** (verified with 0 UB under `cargo +nightly miri test` and fuzzed via `fuzz/fuzz_targets/sal_raw.rs`).
+  - `dwal.rs` — Durable Write-Ahead Log (`DwalEngine`) with IEEE-CRC32 framing, atomic `group_commit`, and torn-tail crash recovery.
+  - `dax_extent.rs` — Zero-copy bounds-checked `DaxExtentView`.
+  - `pinned_handle.rs` — Disjoint-lane `PinnedStatePool` (`Standard` vs. `ExitCritical`) ensuring depositor exits remain unstarved under `FROZEN_SHORTFALL`/`FROZEN_STALE`.
+  - `merkle.rs` & `proof_json.rs` — Offline-verifiable `veritrie.state_proof.v1` (inclusion, non-inclusion, 3-Zone `valueRedacted`), `veritrie.range_proof.v1`, and `veritrie.diff_proof.v1` using domain tags `0x01`/`0x02`/`0x03` and `sha2` hardware intrinsics.
+  - `src/bin/veritrie_proof_tool.rs` — Emits the 10-vector JSON proof bundle verified live by `muabase/tools/test-verify-merkle-proof.mjs`.
+
+### Rust Verification, Miri, Fuzz & Benchmark
+
+```bash
+cargo test
+cargo +nightly miri test -- sal::tests dax_extent::tests pinned_handle::tests
+cargo +nightly fuzz list
+cargo run --release --example veritrie_bench
+```
+
+---
+
+## C++20 Reference Architecture
+
+**VeriTrie** is built from four composable layers:
 
 1. **SAL (`sal.hpp`)** — Segment allocator over demand-paged `mmap` hot segments with `64M` virtual object slots (`MAP_NORESERVE`), explicit per-slot generation counters, `O(1)` `free_bitmap` 16-slot cacheline-group co-location, bounded-memory 2-generation × 16-stripe epoch reclamation (`HotReadGuard`), `hot_cache_budget_bytes` spilling sealed segments to `segments.cold` via **16-lane striped `io_uring` cold readers** (`AsyncColdReader` / `pread` + `1/N^2` MFU promotion), and unlinked `/tmp` ephemeral cold spill (`ephemeral_cold_file`) for `ReadOnly` opens.
 2. **COW-ART, TxSession & Pinned Handles (`cow_art.hpp`, `tx_session.hpp`, `pinned_handle.hpp`)** — Adaptive Radix Tree with path-compressed inner nodes, packed `BTreeLeaf` buckets, multi-slot `ValueTag::Subtree` references, `O(log N)` structural `splice_range` / `remove_range` / `is_equal_range`, ordered cursor ops (`lower_bound`, `less_than`, `max_with_prefix`), abort-safe `TxSession` SAL garbage draining, persistent caller-participating `WaveWorkerPool` in `execute_parallel_batch`, and pooled speculative `PinnedStatePool` / `PinnedStateHandle` arenas with hard per-connection quotas and `StreamPriority::ExitCritical` isolation.
