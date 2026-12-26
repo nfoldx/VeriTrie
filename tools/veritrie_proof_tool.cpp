@@ -83,7 +83,7 @@ namespace
               .header_signature = "",
           });
 
-      // 6) 3-Zone redacted inclusion commitment (value withheld, entryHash proven)
+      // 6) Private-Edge redacted inclusion commitment (value withheld, entryHash proven)
       AnchoredMerkleProof redacted_inc;
       redacted_inc.anchor         = make_anchor();
       redacted_inc.value_tag      = ValueTag::Bytes;

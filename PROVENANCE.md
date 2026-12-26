@@ -35,7 +35,7 @@ Downstream consumers (`nfoldx/muabase`, `tseyt/muabase`, and third-party C++20 h
 - `include/veritrie/live_sql.hpp` — `muabase.live_sql.v1` query/delta fan-out primitives.
 - `include/veritrie/node_mode.hpp` — `Standalone` / `Anchor` / `Bft` storage durability profiles.
 - `include/veritrie/pinned_handle.hpp` — `PinnedStatePool` / `PinnedStateHandle` with `StreamPriority::ExitCritical` isolation.
-- `include/veritrie/proof.hpp` — `veritrie.state_proof.v1` (incl. 3-Zone `valueRedacted`), `veritrie.range_proof.v1`, `veritrie.diff_proof.v1`.
+- `include/veritrie/proof.hpp` — `veritrie.state_proof.v1` (incl. Private-Edge `valueRedacted`), `veritrie.range_proof.v1`, `veritrie.diff_proof.v1`.
 - `include/veritrie/realtime_bus.hpp` — `RealtimeEventBus::publish_diff_commit` change-stream fan-out.
 - `include/veritrie/sal.hpp` — 64B Segment Allocator, 2-gen × 16-stripe `HotReadGuard`, 16-lane striped `io_uring` cold reader.
 - `include/veritrie/store.hpp` — `Store`, `Delta` contiguous arena overlays, `veritrie.lock`, `veritrie.ckpt`, `Store::compact()`.

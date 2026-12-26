@@ -1,5 +1,5 @@
 //! Cryptographic Merkleizer & offline verifier for:
-//! - `veritrie.state_proof.v1` (inclusion, non-inclusion, 3-Zone `valueRedacted`)
+//! - `veritrie.state_proof.v1` (inclusion, non-inclusion, Private-Edge `valueRedacted`)
 //! - `veritrie.range_proof.v1` (omission-resistant ordered range completeness + pagination)
 //! - `veritrie.diff_proof.v1`  (sparse skeleton state-transition `pre_root -> post_root`)
 //!

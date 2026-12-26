@@ -359,7 +359,7 @@ SCENARIO("Merkleizer memoization remains sound when SAL PtrAddress slots are rec
    }
 }
 
-SCENARIO("Redacted 3-Zone state_proof.v1 hides sensitive payloads while preserving inclusion binding")
+SCENARIO("Redacted Private-Edge state_proof.v1 hides sensitive payloads while preserving inclusion binding")
 {
    GIVEN("a populated CowArt state with sensitive PII-free commitment values")
    {

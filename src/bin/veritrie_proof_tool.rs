@@ -93,7 +93,7 @@ fn emit_vectors() {
         proof: Merkleizer::prove_inclusion(&solo, b"waqf/corpus"),
     };
 
-    // 6) 3-Zone redacted inclusion commitment
+    // 6) Private-Edge redacted inclusion commitment
     let receipt_2_val = art.get(&root, b"receipt/0002").unwrap();
     let redacted_inc = AnchoredMerkleProof {
         version: PROOF_VERSION.to_string(),

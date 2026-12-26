@@ -66,7 +66,7 @@ namespace veritrie
       BlockHeaderAnchor      anchor{};
       ValueTag               value_tag      = ValueTag::Bytes;
       std::vector<std::byte> value          = {};
-      bool                   value_redacted = false;  // 3-Zone commitment-only proof: value withheld, entry_hash verified
+      bool                   value_redacted = false;  // Private-Edge commitment-only proof: value withheld, entry_hash verified
       Checksum256            entry_hash{};
       MerkleProof            proof{};
    };
