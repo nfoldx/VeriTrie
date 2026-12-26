@@ -16,9 +16,10 @@ namespace veritrie
 {
    enum class NodeExecutionMode : std::uint8_t
    {
-      Standalone = 0,  // Single-node local DWAL, zero BFT quorum overhead
-      Anchor     = 1,  // Single-node DWAL + periodic Merkle checkpoint emission
-      Bft        = 2,  // 3f + 1 validator BFT quorum + per-block Merkle root
+      Dev       = 0,  // Local dev sandbox DWAL, zero quorum overhead
+      Anchored  = 1,  // Single-operator DWAL + periodic Merkle checkpoint emission
+      Witnessed = 2,  // Single-operator DWAL + live independent external witnesses
+      Federated = 3,  // 3f + 1 multi-org validator quorum + per-block Merkle root
    };
 
    std::optional<NodeExecutionMode> parse_node_mode(std::string_view mode_str) noexcept;
@@ -26,16 +27,18 @@ namespace veritrie
 
    struct NodeModeConfig
    {
-      NodeExecutionMode mode                    = NodeExecutionMode::Standalone;
+      NodeExecutionMode mode                    = NodeExecutionMode::Dev;
       std::uint64_t     anchor_interval_commits = 64;
       bool              sync_wal_on_commit      = false;
       std::uint32_t     validator_count         = 1;
+      std::uint32_t     witness_count           = 0;
       std::string       producer_name           = "local";
       std::size_t       segment_bytes           = 1024 * 1024;
    };
 
-   // Validates mode invariants (e.g., BFT requires validator_count >= 4 for 3f + 1 safety,
-   // Anchor requires anchor_interval_commits >= 1). Throws std::invalid_argument on violation.
+   // Validates mode invariants (e.g., Federated requires validator_count >= 4 for 3f + 1 safety,
+   // Witnessed requires witness_count >= 1 and anchor_interval_commits >= 1,
+   // Anchored requires anchor_interval_commits >= 1). Throws std::invalid_argument on violation.
    void validate_node_mode_config(const NodeModeConfig& cfg);
 
    struct CheckpointRecord
@@ -46,8 +49,9 @@ namespace veritrie
    };
 
    // Execution-mode runtime binding SegmentAllocator, CowArt, DwalEngine, and Merkleizer.
-   // Supports zero-config single-node DWAL crash recovery (Standalone), periodic Merkle
-   // checkpointing (Anchor), and strict per-commit durable Merkle sealing (Bft).
+   // Supports zero-config local DWAL crash recovery (Dev), periodic Merkle checkpointing
+   // (Anchored), live external witness verification (Witnessed), and strict per-commit
+   // durable Merkle sealing (Federated).
    class ModeRuntime
    {
      public:

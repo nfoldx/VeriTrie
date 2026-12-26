@@ -10,12 +10,14 @@ namespace veritrie
 {
    std::optional<NodeExecutionMode> parse_node_mode(std::string_view mode_str) noexcept
    {
-      if (mode_str == "standalone")
-         return NodeExecutionMode::Standalone;
-      if (mode_str == "anchor")
-         return NodeExecutionMode::Anchor;
-      if (mode_str == "bft")
-         return NodeExecutionMode::Bft;
+      if (mode_str == "dev")
+         return NodeExecutionMode::Dev;
+      if (mode_str == "anchored")
+         return NodeExecutionMode::Anchored;
+      if (mode_str == "witnessed")
+         return NodeExecutionMode::Witnessed;
+      if (mode_str == "federated")
+         return NodeExecutionMode::Federated;
       return std::nullopt;
    }
 
@@ -23,14 +25,16 @@ namespace veritrie
    {
       switch (mode)
       {
-         case NodeExecutionMode::Standalone:
-            return "standalone";
-         case NodeExecutionMode::Anchor:
-            return "anchor";
-         case NodeExecutionMode::Bft:
-            return "bft";
+         case NodeExecutionMode::Dev:
+            return "dev";
+         case NodeExecutionMode::Anchored:
+            return "anchored";
+         case NodeExecutionMode::Witnessed:
+            return "witnessed";
+         case NodeExecutionMode::Federated:
+            return "federated";
       }
-      return "standalone";
+      return "dev";
    }
 
    void validate_node_mode_config(const NodeModeConfig& cfg)
@@ -40,20 +44,28 @@ namespace veritrie
 
       switch (cfg.mode)
       {
-         case NodeExecutionMode::Standalone:
+         case NodeExecutionMode::Dev:
             if (cfg.validator_count == 0)
-               throw std::invalid_argument("standalone mode requires validator_count >= 1");
+               throw std::invalid_argument("dev mode requires validator_count >= 1");
             break;
-         case NodeExecutionMode::Anchor:
+         case NodeExecutionMode::Anchored:
             if (cfg.anchor_interval_commits == 0)
-               throw std::invalid_argument("anchor mode requires anchor_interval_commits >= 1");
+               throw std::invalid_argument("anchored mode requires anchor_interval_commits >= 1");
             if (cfg.validator_count == 0)
-               throw std::invalid_argument("anchor mode requires validator_count >= 1");
+               throw std::invalid_argument("anchored mode requires validator_count >= 1");
             break;
-         case NodeExecutionMode::Bft:
+         case NodeExecutionMode::Witnessed:
+            if (cfg.anchor_interval_commits == 0)
+               throw std::invalid_argument("witnessed mode requires anchor_interval_commits >= 1");
+            if (cfg.validator_count == 0)
+               throw std::invalid_argument("witnessed mode requires validator_count >= 1");
+            if (cfg.witness_count == 0)
+               throw std::invalid_argument("witnessed mode requires witness_count >= 1");
+            break;
+         case NodeExecutionMode::Federated:
             if (cfg.validator_count < 4)
                throw std::invalid_argument(
-                   "bft mode requires validator_count >= 4 (3f + 1 Byzantine quorum invariant)");
+                   "federated mode requires validator_count >= 4 (3f + 1 Byzantine quorum invariant)");
             break;
       }
    }
@@ -74,9 +86,9 @@ namespace veritrie
 
       static SyncPolicy resolve_sync_policy(const NodeModeConfig& cfg) noexcept
       {
-         if (cfg.mode == NodeExecutionMode::Bft || cfg.sync_wal_on_commit)
+         if (cfg.mode == NodeExecutionMode::Federated || cfg.sync_wal_on_commit)
             return SyncPolicy::Full;
-         if (cfg.mode == NodeExecutionMode::Anchor)
+         if (cfg.mode == NodeExecutionMode::Anchored || cfg.mode == NodeExecutionMode::Witnessed)
             return SyncPolicy::Flush;
          return SyncPolicy::None;
       }
@@ -93,7 +105,7 @@ namespace veritrie
                  store.art(),
                  DwalConfig{
                      .swap_threshold_ops = 100'000,
-                     .sync_wal_on_write  = (cfg.mode == NodeExecutionMode::Bft) || cfg.sync_wal_on_commit,
+                     .sync_wal_on_write  = (cfg.mode == NodeExecutionMode::Federated) || cfg.sync_wal_on_commit,
                  }),
             merkleizer(store.art())
       {
@@ -125,7 +137,7 @@ namespace veritrie
       CheckpointRecord emit_checkpoint()
       {
          current_root         = dwal.flush(kDefaultRootId, true);
-         const bool must_sync = (cfg.mode != NodeExecutionMode::Standalone) || cfg.sync_wal_on_commit;
+         const bool must_sync = (cfg.mode != NodeExecutionMode::Dev) || cfg.sync_wal_on_commit;
          persist_snapshot(must_sync);
          auto             root = merkleizer.compute_root(current_root);
          CheckpointRecord rec{
@@ -158,7 +170,7 @@ namespace veritrie
                                                           std::span<const std::byte> value)
    {
       const bool must_sync =
-          (_impl->cfg.mode == NodeExecutionMode::Bft) || _impl->cfg.sync_wal_on_commit;
+          (_impl->cfg.mode == NodeExecutionMode::Federated) || _impl->cfg.sync_wal_on_commit;
 
       DwalMutation mut{
           .is_remove = false,
@@ -170,11 +182,12 @@ namespace veritrie
                               must_sync);
       ++_impl->commits;
 
-      if (_impl->cfg.mode == NodeExecutionMode::Bft)
+      if (_impl->cfg.mode == NodeExecutionMode::Federated)
       {
          return _impl->emit_checkpoint();
       }
-      if (_impl->cfg.mode == NodeExecutionMode::Anchor &&
+      if ((_impl->cfg.mode == NodeExecutionMode::Anchored ||
+           _impl->cfg.mode == NodeExecutionMode::Witnessed) &&
           _impl->cfg.anchor_interval_commits > 0 &&
           (_impl->commits % _impl->cfg.anchor_interval_commits) == 0)
       {

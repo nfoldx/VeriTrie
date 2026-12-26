@@ -12,20 +12,20 @@ using ScopedDir = veritrie::detail::ScopedTempDir;
 using veritrie::detail::bspan;
 using veritrie::detail::sview;
 
-SCENARIO("Standalone mode commits persist across ungraceful restart via DWAL replay")
+SCENARIO("Dev mode commits persist across ungraceful restart via DWAL replay")
 {
-   GIVEN("a ModeRuntime initialized in Standalone mode with zero peers")
+   GIVEN("a ModeRuntime initialized in Dev mode with zero peers")
    {
-      ScopedDir dir{"mode_standalone_recovery"};
+      ScopedDir dir{"mode_dev_recovery"};
 
       WHEN("keys are committed without manual flush and the runtime is destroyed and reopened")
       {
          {
             ModeRuntime rt{dir.path, NodeModeConfig{
-                                         .mode          = NodeExecutionMode::Standalone,
+                                         .mode          = NodeExecutionMode::Dev,
                                          .segment_bytes = 64 * 1024,
                                      }};
-            REQUIRE(rt.mode() == NodeExecutionMode::Standalone);
+            REQUIRE(rt.mode() == NodeExecutionMode::Dev);
             auto cp1 = rt.commit_kv(bspan("flavor/bastani"), bspan("stock:50"));
             auto cp2 = rt.commit_kv(bspan("flavor/sheer-yakh"), bspan("stock:35"));
             REQUIRE(!cp1.has_value());
@@ -34,7 +34,7 @@ SCENARIO("Standalone mode commits persist across ungraceful restart via DWAL rep
          }
 
          ModeRuntime reopened{dir.path, NodeModeConfig{
-                                            .mode          = NodeExecutionMode::Standalone,
+                                            .mode          = NodeExecutionMode::Dev,
                                             .segment_bytes = 64 * 1024,
                                         }};
 
@@ -50,14 +50,14 @@ SCENARIO("Standalone mode commits persist across ungraceful restart via DWAL rep
    }
 }
 
-SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_proof.v1 proofs")
+SCENARIO("Anchored mode emits periodic Merkle checkpoints and verifiable state_proof.v1 proofs")
 {
-   GIVEN("a ModeRuntime in Anchor mode with anchor_interval_commits = 3")
+   GIVEN("a ModeRuntime in Anchored mode with anchor_interval_commits = 3")
    {
-      ScopedDir dir{"mode_anchor_checkpoints"};
+      ScopedDir dir{"mode_anchored_checkpoints"};
       auto      rt = std::make_unique<ModeRuntime>(
           dir.path, NodeModeConfig{
-                        .mode                    = NodeExecutionMode::Anchor,
+                        .mode                    = NodeExecutionMode::Anchored,
                         .anchor_interval_commits = 3,
                         .producer_name           = "coldflower-nyc",
                         .segment_bytes           = 64 * 1024,
@@ -89,7 +89,7 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
             rt.reset();
 
             ModeRuntime reopened{dir.path, NodeModeConfig{
-                                               .mode                    = NodeExecutionMode::Anchor,
+                                               .mode                    = NodeExecutionMode::Anchored,
                                                .anchor_interval_commits = 3,
                                                .producer_name           = "coldflower-nyc",
                                                .segment_bytes           = 64 * 1024,
@@ -101,7 +101,7 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
             REQUIRE(reopened_bundle.anchor.state_root == c3->state_root);
             REQUIRE(verify_anchored_proof(reopened_bundle));
 
-            // Next 3 commits advance cleanly and seal checkpoint 6 on durable Anchor store
+            // Next 3 commits advance cleanly and seal checkpoint 6 on durable Anchored store
             REQUIRE(!reopened.commit_kv(bspan("order/4"), bspan("paid:6000")).has_value());
             REQUIRE(!reopened.commit_kv(bspan("order/5"), bspan("paid:7500")).has_value());
             auto c6 = reopened.commit_kv(bspan("order/6"), bspan("paid:9000"));
@@ -112,45 +112,61 @@ SCENARIO("Anchor mode emits periodic Merkle checkpoints and verifiable state_pro
    }
 }
 
-SCENARIO("BFT mode enforces the 3f + 1 validator quorum invariant and per-commit checkpoints")
+SCENARIO("Witnessed and Federated modes enforce witness/quorum invariants and checkpoints")
 {
    GIVEN("mode parser and configuration validator")
    {
-      WHEN("parsing valid and invalid mode strings and validating BFT validator counts")
+      WHEN("parsing valid and invalid mode strings and validating Witnessed and Federated counts")
       {
-         REQUIRE(parse_node_mode("standalone") == NodeExecutionMode::Standalone);
-         REQUIRE(parse_node_mode("anchor") == NodeExecutionMode::Anchor);
-         REQUIRE(parse_node_mode("bft") == NodeExecutionMode::Bft);
+         REQUIRE(parse_node_mode("dev") == NodeExecutionMode::Dev);
+         REQUIRE(parse_node_mode("anchored") == NodeExecutionMode::Anchored);
+         REQUIRE(parse_node_mode("witnessed") == NodeExecutionMode::Witnessed);
+         REQUIRE(parse_node_mode("federated") == NodeExecutionMode::Federated);
          REQUIRE(!parse_node_mode("raft-invalid").has_value());
-         REQUIRE(node_mode_to_string(NodeExecutionMode::Bft) == "bft");
+         REQUIRE(node_mode_to_string(NodeExecutionMode::Federated) == "federated");
+         REQUIRE(node_mode_to_string(NodeExecutionMode::Witnessed) == "witnessed");
 
-         bool bft_small_rejected = false;
+         bool witnessed_zero_rejected = false;
          try
          {
             validate_node_mode_config(NodeModeConfig{
-                .mode            = NodeExecutionMode::Bft,
+                .mode          = NodeExecutionMode::Witnessed,
+                .witness_count = 0,
+            });
+         }
+         catch (const std::invalid_argument&)
+         {
+            witnessed_zero_rejected = true;
+         }
+
+         bool federated_small_rejected = false;
+         try
+         {
+            validate_node_mode_config(NodeModeConfig{
+                .mode            = NodeExecutionMode::Federated,
                 .validator_count = 3,
             });
          }
          catch (const std::invalid_argument&)
          {
-            bft_small_rejected = true;
+            federated_small_rejected = true;
          }
 
-         ScopedDir   dir{"mode_bft_seal"};
-         ModeRuntime bft_rt{dir.path, NodeModeConfig{
-                                          .mode            = NodeExecutionMode::Bft,
+         ScopedDir   dir{"mode_federated_seal"};
+         ModeRuntime fed_rt{dir.path, NodeModeConfig{
+                                          .mode            = NodeExecutionMode::Federated,
                                           .validator_count = 4,
                                           .segment_bytes   = 64 * 1024,
                                       }};
-         auto        cp = bft_rt.commit_kv(bspan("escrow/1"), bspan("funded:10000"));
+         auto        cp = fed_rt.commit_kv(bspan("escrow/1"), bspan("funded:10000"));
 
-         THEN("validator_count < 4 is rejected and valid BFT seals a checkpoint on every commit")
+         THEN("invalid witness/validator counts are rejected and valid Federated seals every commit")
          {
-            REQUIRE(bft_small_rejected);
+            REQUIRE(witnessed_zero_rejected);
+            REQUIRE(federated_small_rejected);
             REQUIRE(cp.has_value());
             REQUIRE(cp->commit_seq == 1);
-            REQUIRE(bft_rt.checkpoints().size() == 1);
+            REQUIRE(fed_rt.checkpoints().size() == 1);
          }
       }
    }
@@ -158,5 +174,5 @@ SCENARIO("BFT mode enforces the 3f + 1 validator quorum invariant and per-commit
 
 int main()
 {
-   return bdd_lite::run_all("VeriTrie Standalone / Anchor / BFT Execution Modes BDD Suite");
+   return bdd_lite::run_all("VeriTrie Dev / Anchored / Witnessed / Federated Execution Modes BDD Suite");
 }
