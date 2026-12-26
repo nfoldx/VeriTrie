@@ -40,3 +40,98 @@ fn sal_cold_tier_spillover_and_read_back() {
     assert_eq!(sal.read(a0).unwrap(), payload);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cow_patricia_prefix_keys_remove_collapse_and_snapshot_isolation() {
+    let art = CowArt::new();
+    let r0 = ArtRoot::empty();
+    assert_eq!(Merkleizer::compute_root(&r0), [0u8; 32]);
+
+    // Insert prefix chains and sibling branches (exercises all Split/Leaf/Terminal cases)
+    let keys: &[(&[u8], &[u8])] = &[
+        (b"a", b"1"),
+        (b"ab", b"2"),
+        (b"abc", b"3"),
+        (b"abd", b"4"),
+        (b"b", b"5"),
+        (b"ba", b"6"),
+        (b"", b"0"),
+    ];
+    let mut r = r0.clone();
+    for (k, v) in keys {
+        r = art.upsert(&r, k, v);
+    }
+    assert_eq!(r.len(), keys.len());
+    // Lexicographical iteration order
+    let collected: Vec<Vec<u8>> = r.iter().map(|(k, _)| k.to_vec()).collect();
+    let mut expected: Vec<Vec<u8>> = keys.iter().map(|(k, _)| k.to_vec()).collect();
+    expected.sort();
+    assert_eq!(collected, expected);
+
+    // Snapshot isolation: mutating r_next must not alter r or its root hash
+    let root_before = Merkleizer::compute_root(&r);
+    let r_updated = art.upsert(&r, b"ab", b"22");
+    assert_eq!(art.get(&r, b"ab"), Some(b"2".to_vec()));
+    assert_eq!(art.get(&r_updated, b"ab"), Some(b"22".to_vec()));
+    assert_eq!(Merkleizer::compute_root(&r), root_before);
+    assert_ne!(Merkleizer::compute_root(&r_updated), root_before);
+
+    // Remove keys one by one back to empty (exercises terminal removal & split collapse)
+    let mut cur = r_updated.clone();
+    for (k, _) in keys {
+        let (next, removed) = art.remove(&cur, k);
+        assert!(removed, "expected removal of {:?}", k);
+        assert_eq!(art.get(&next, k), None);
+        // Removing again is a no-op
+        let (again, removed2) = art.remove(&next, k);
+        assert!(!removed2);
+        assert_eq!(again, next);
+        cur = next;
+    }
+    assert!(cur.is_empty());
+    assert_eq!(cur.len(), 0);
+    assert_eq!(Merkleizer::compute_root(&cur), [0u8; 32]);
+
+    // Re-inserting in reverse order produces the exact same canonical Merkle root
+    let mut r_rev = ArtRoot::empty();
+    for (k, v) in keys.iter().rev() {
+        r_rev = art.upsert(&r_rev, k, v);
+    }
+    assert_eq!(Merkleizer::compute_root(&r_rev), root_before);
+    assert_eq!(r_rev, r);
+
+    // Proofs on prefix-heavy tree
+    let inc = Merkleizer::prove_inclusion(&r, b"ab");
+    assert!(inc.is_inclusion);
+    let non_inc = Merkleizer::prove_non_inclusion(&r, b"abe");
+    assert!(!non_inc.is_inclusion);
+    let range = Merkleizer::prove_range(&r, b"a", b"b", 2);
+    assert_eq!(range.entries.len(), 2);
+    assert!(range.has_more);
+    assert_eq!(range.next_key, b"abc");
+
+    let anchor = veritrie::BlockHeaderAnchor {
+        block_num: 1,
+        block_id: "00000001".into(),
+        producer: "p1".into(),
+        state_root: Merkleizer::compute_root(&r_updated),
+        header_signature: String::new(),
+    };
+    let diff = Merkleizer::prove_diff_roots(&r, &r_updated, anchor);
+    assert_eq!(diff.proof.pre_state_root, root_before);
+    assert_eq!(diff.proof.mutations.len(), 1);
+    assert_eq!(diff.proof.mutations[0].key, b"ab");
+}
+
+#[test]
+fn chunked_sha256_root_single_and_multi_thread_are_bit_identical() {
+    let payload: Vec<u8> = (0usize..(1024 * 1024))
+        .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+        .collect();
+    let r1 = veritrie::chunked_sha256_root(&payload, 64 * 1024, 1);
+    let r4 = veritrie::chunked_sha256_root(&payload, 64 * 1024, 4);
+    assert_eq!(r1, r4);
+    assert_ne!(r1, [0u8; 32]);
+    let empty = veritrie::chunked_sha256_root(&[], 64 * 1024, 4);
+    assert_ne!(empty, r1);
+}

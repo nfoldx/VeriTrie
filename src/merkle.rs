@@ -6,8 +6,11 @@
 //! Matches `muabase/tools/verify-merkle-proof.mjs` and C++ `detail/merkle_hash.hpp`
 //! bit-for-bit using domain tags `0x01`, `0x02`, and `0x03`.
 
-use crate::cow_art::{ArtRoot, ValueTag};
+use crate::cow_art::{
+    compute_entry_hash, compute_root_envelope_hash, ArtRoot, EntryValue, TrieNode, ValueTag,
+};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub const PROOF_VERSION: &str = "veritrie.state_proof.v1";
 pub const RANGE_PROOF_VERSION: &str = "veritrie.range_proof.v1";
@@ -176,44 +179,6 @@ pub struct AnchoredDiffProof {
     pub proof: DiffProof,
 }
 
-/// Internal canonical Patricia trie built from sorted `(key, entry_hash)` pairs.
-#[derive(Debug, Clone)]
-enum PatNode {
-    Leaf {
-        edge_prefix: Vec<u8>,
-        full_key: Vec<u8>,
-        entry_hash: Checksum256,
-    },
-    Split {
-        edge_prefix: Vec<u8>,
-        has_terminal: bool,
-        terminal_key: Vec<u8>,
-        terminal_hash: Checksum256,
-        children: Vec<(u8, PatNode)>,
-        core_hash: Checksum256,
-    },
-}
-
-impl PatNode {
-    fn edge_prefix(&self) -> &[u8] {
-        match self {
-            PatNode::Leaf { edge_prefix, .. } => edge_prefix,
-            PatNode::Split { edge_prefix, .. } => edge_prefix,
-        }
-    }
-
-    fn core_hash(&self) -> Checksum256 {
-        match self {
-            PatNode::Leaf { entry_hash, .. } => *entry_hash,
-            PatNode::Split { core_hash, .. } => *core_hash,
-        }
-    }
-
-    fn is_leaf(&self) -> bool {
-        matches!(self, PatNode::Leaf { .. })
-    }
-}
-
 fn sha256_finish(h: Sha256) -> Checksum256 {
     let d = h.finalize();
     let mut out = [0u8; 32];
@@ -222,18 +187,7 @@ fn sha256_finish(h: Sha256) -> Checksum256 {
 }
 
 pub fn hash_entry(key: &[u8], tag: ValueTag, value: &[u8]) -> Checksum256 {
-    let mut h = Sha256::new();
-    h.update([DOMAIN_TAG_ENTRY]);
-    h.update((key.len() as u32).to_le_bytes());
-    if !key.is_empty() {
-        h.update(key);
-    }
-    h.update([tag as u8]);
-    h.update((value.len() as u32).to_le_bytes());
-    if !value.is_empty() {
-        h.update(value);
-    }
-    sha256_finish(h)
+    compute_entry_hash(key, tag, value)
 }
 
 pub fn hash_split_core(
@@ -254,84 +208,13 @@ pub fn hash_split_core(
         if !c.edge_prefix.is_empty() {
             h.update(&c.edge_prefix);
         }
-        h.update(&c.core_hash);
+        h.update(c.core_hash);
     }
     sha256_finish(h)
 }
 
 pub fn hash_root_envelope(root_prefix: &[u8], core_hash: &Checksum256) -> Checksum256 {
-    let mut h = Sha256::new();
-    h.update([DOMAIN_TAG_ROOT_ENVELOPE]);
-    h.update((root_prefix.len() as u16).to_le_bytes());
-    if !root_prefix.is_empty() {
-        h.update(root_prefix);
-    }
-    h.update(core_hash);
-    sha256_finish(h)
-}
-
-fn build_pat_tree(entries: &[(Vec<u8>, Checksum256)], depth: usize) -> PatNode {
-    if entries.len() == 1 {
-        let (ref k, eh) = entries[0];
-        return PatNode::Leaf {
-            edge_prefix: k[depth..].to_vec(),
-            full_key: k.clone(),
-            entry_hash: eh,
-        };
-    }
-
-    let first_k = &entries[0].0;
-    let last_k = &entries[entries.len() - 1].0;
-    let max_lcp = first_k.len().min(last_k.len());
-    let mut lcp = 0;
-    while depth + lcp < max_lcp && first_k[depth + lcp] == last_k[depth + lcp] {
-        lcp += 1;
-    }
-    let split_pos = depth + lcp;
-    let mut has_terminal = false;
-    let mut terminal_key = Vec::new();
-    let mut terminal_hash = [0u8; 32];
-    let mut idx = 0;
-    if entries[0].0.len() == split_pos {
-        has_terminal = true;
-        terminal_key = entries[0].0.clone();
-        terminal_hash = entries[0].1;
-        idx = 1;
-    }
-
-    let mut children = Vec::new();
-    let mut siblings = Vec::new();
-    while idx < entries.len() {
-        let b = entries[idx].0[split_pos];
-        let start = idx;
-        while idx < entries.len() && entries[idx].0[split_pos] == b {
-            idx += 1;
-        }
-        let child = build_pat_tree(&entries[start..idx], split_pos + 1);
-        siblings.push(MerkleSibling {
-            branch_byte: b,
-            is_leaf: child.is_leaf(),
-            edge_prefix: child.edge_prefix().to_vec(),
-            core_hash: child.core_hash(),
-        });
-        children.push((b, child));
-    }
-
-    let core_hash = hash_split_core(has_terminal, &terminal_hash, &siblings);
-    PatNode::Split {
-        edge_prefix: first_k[depth..split_pos].to_vec(),
-        has_terminal,
-        terminal_key,
-        terminal_hash,
-        children,
-        core_hash,
-    }
-}
-
-fn sorted_digests(root: &ArtRoot) -> Vec<(Vec<u8>, Checksum256)> {
-    root.iter()
-        .map(|(k, v)| (k.to_vec(), hash_entry(k, v.tag, &v.bytes)))
-        .collect()
+    compute_root_envelope_hash(root_prefix, core_hash)
 }
 
 fn leaf_outside_range(key: &[u8], lower: &[u8], upper: &[u8]) -> bool {
@@ -371,6 +254,263 @@ fn key_successor(k: &[u8]) -> Vec<u8> {
     out
 }
 
+fn collect_range_entries<'a>(
+    node: &'a TrieNode,
+    prefix_before: &[u8],
+    lower: &[u8],
+    upper: &[u8],
+    max_collect: usize,
+    out: &mut Vec<(&'a [u8], &'a EntryValue, Checksum256)>,
+) {
+    if max_collect > 0 && out.len() >= max_collect {
+        return;
+    }
+    match node {
+        TrieNode::Leaf {
+            full_key, value, ..
+        } => {
+            if !leaf_outside_range(full_key, lower, upper) {
+                out.push((full_key.as_slice(), value, node.core_hash()));
+            }
+        }
+        TrieNode::Split {
+            edge_prefix,
+            terminal,
+            children,
+            ..
+        } => {
+            let mut full_prefix = Vec::with_capacity(prefix_before.len() + edge_prefix.len());
+            full_prefix.extend_from_slice(prefix_before);
+            full_prefix.extend_from_slice(edge_prefix);
+            if subtree_outside_range(&full_prefix, lower, upper) {
+                return;
+            }
+            if let Some(term) = terminal {
+                if !leaf_outside_range(&term.full_key, lower, upper) {
+                    out.push((term.full_key.as_slice(), &term.value, term.hash()));
+                    if max_collect > 0 && out.len() >= max_collect {
+                        return;
+                    }
+                }
+            }
+            for (b, ch) in children {
+                let mut next_before = Vec::with_capacity(full_prefix.len() + 1);
+                next_before.extend_from_slice(&full_prefix);
+                next_before.push(*b);
+                collect_range_entries(ch, &next_before, lower, upper, max_collect, out);
+                if max_collect > 0 && out.len() >= max_collect {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn collect_all_entries_as_mutations(node: &TrieNode, op: DiffOp, out: &mut Vec<DiffMutation>) {
+    match node {
+        TrieNode::Leaf {
+            full_key, value, ..
+        } => {
+            let (val, eh) = match op {
+                DiffOp::Upsert => (value.bytes.clone(), node.core_hash()),
+                DiffOp::Remove => (Vec::new(), [0u8; 32]),
+            };
+            out.push(DiffMutation {
+                op,
+                key: full_key.clone(),
+                value_tag: value.tag,
+                value: val,
+                value_redacted: false,
+                entry_hash: eh,
+            });
+        }
+        TrieNode::Split {
+            terminal, children, ..
+        } => {
+            if let Some(term) = terminal {
+                let (val, eh) = match op {
+                    DiffOp::Upsert => (term.value.bytes.clone(), term.hash()),
+                    DiffOp::Remove => (Vec::new(), [0u8; 32]),
+                };
+                out.push(DiffMutation {
+                    op,
+                    key: term.full_key.clone(),
+                    value_tag: term.value.tag,
+                    value: val,
+                    value_redacted: false,
+                    entry_hash: eh,
+                });
+            }
+            for (_, ch) in children {
+                collect_all_entries_as_mutations(ch, op, out);
+            }
+        }
+    }
+}
+
+fn collect_subtree_entries<'a>(
+    node: &'a TrieNode,
+    out: &mut Vec<(&'a [u8], &'a EntryValue, Checksum256)>,
+) {
+    match node {
+        TrieNode::Leaf {
+            full_key, value, ..
+        } => {
+            out.push((full_key.as_slice(), value, node.core_hash()));
+        }
+        TrieNode::Split {
+            terminal, children, ..
+        } => {
+            if let Some(term) = terminal {
+                out.push((term.full_key.as_slice(), &term.value, term.hash()));
+            }
+            for (_, ch) in children {
+                collect_subtree_entries(ch, out);
+            }
+        }
+    }
+}
+
+fn diff_nodes(pre: &Arc<TrieNode>, post: &Arc<TrieNode>, out: &mut Vec<DiffMutation>) {
+    if Arc::ptr_eq(pre, post) {
+        return;
+    }
+    match (pre.as_ref(), post.as_ref()) {
+        (
+            TrieNode::Split {
+                edge_prefix: ep1,
+                terminal: t1,
+                children: c1,
+                ..
+            },
+            TrieNode::Split {
+                edge_prefix: ep2,
+                terminal: t2,
+                children: c2,
+                ..
+            },
+        ) if ep1 == ep2 => {
+            match (t1, t2) {
+                (None, None) => {}
+                (Some(a), None) => out.push(DiffMutation {
+                    op: DiffOp::Remove,
+                    key: a.full_key.clone(),
+                    value_tag: a.value.tag,
+                    value: Vec::new(),
+                    value_redacted: false,
+                    entry_hash: [0u8; 32],
+                }),
+                (None, Some(b)) => out.push(DiffMutation {
+                    op: DiffOp::Upsert,
+                    key: b.full_key.clone(),
+                    value_tag: b.value.tag,
+                    value: b.value.bytes.clone(),
+                    value_redacted: false,
+                    entry_hash: b.hash(),
+                }),
+                (Some(a), Some(b)) => {
+                    if a.value.tag != b.value.tag || a.value.bytes != b.value.bytes {
+                        out.push(DiffMutation {
+                            op: DiffOp::Upsert,
+                            key: b.full_key.clone(),
+                            value_tag: b.value.tag,
+                            value: b.value.bytes.clone(),
+                            value_redacted: false,
+                            entry_hash: b.hash(),
+                        });
+                    }
+                }
+            }
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < c1.len() || j < c2.len() {
+                if j == c2.len() || (i < c1.len() && c1[i].0 < c2[j].0) {
+                    collect_all_entries_as_mutations(&c1[i].1, DiffOp::Remove, out);
+                    i += 1;
+                } else if i == c1.len() || c2[j].0 < c1[i].0 {
+                    collect_all_entries_as_mutations(&c2[j].1, DiffOp::Upsert, out);
+                    j += 1;
+                } else {
+                    diff_nodes(&c1[i].1, &c2[j].1, out);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        (
+            TrieNode::Leaf {
+                full_key: k1,
+                value: v1,
+                ..
+            },
+            TrieNode::Leaf {
+                full_key: k2,
+                value: v2,
+                ..
+            },
+        ) if k1 == k2 => {
+            if v1.tag != v2.tag || v1.bytes != v2.bytes {
+                out.push(DiffMutation {
+                    op: DiffOp::Upsert,
+                    key: k2.clone(),
+                    value_tag: v2.tag,
+                    value: v2.bytes.clone(),
+                    value_redacted: false,
+                    entry_hash: post.core_hash(),
+                });
+            }
+        }
+        _ => {
+            let mut pre_entries = Vec::new();
+            let mut post_entries = Vec::new();
+            collect_subtree_entries(pre, &mut pre_entries);
+            collect_subtree_entries(post, &mut post_entries);
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < pre_entries.len() || j < post_entries.len() {
+                if j == post_entries.len()
+                    || (i < pre_entries.len() && pre_entries[i].0 < post_entries[j].0)
+                {
+                    let (k, v, _) = pre_entries[i];
+                    out.push(DiffMutation {
+                        op: DiffOp::Remove,
+                        key: k.to_vec(),
+                        value_tag: v.tag,
+                        value: Vec::new(),
+                        value_redacted: false,
+                        entry_hash: [0u8; 32],
+                    });
+                    i += 1;
+                } else if i == pre_entries.len() || post_entries[j].0 < pre_entries[i].0 {
+                    let (k, v, eh) = post_entries[j];
+                    out.push(DiffMutation {
+                        op: DiffOp::Upsert,
+                        key: k.to_vec(),
+                        value_tag: v.tag,
+                        value: v.bytes.clone(),
+                        value_redacted: false,
+                        entry_hash: eh,
+                    });
+                    j += 1;
+                } else {
+                    let (k, pv, _) = pre_entries[i];
+                    let (_, qv, qh) = post_entries[j];
+                    if pv.tag != qv.tag || pv.bytes != qv.bytes {
+                        out.push(DiffMutation {
+                            op: DiffOp::Upsert,
+                            key: k.to_vec(),
+                            value_tag: qv.tag,
+                            value: qv.bytes.clone(),
+                            value_redacted: false,
+                            entry_hash: qh,
+                        });
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
 pub struct Merkleizer;
 
 impl Merkleizer {
@@ -379,34 +519,34 @@ impl Merkleizer {
     }
 
     pub fn compute_root(root: &ArtRoot) -> Checksum256 {
-        let digests = sorted_digests(root);
-        if digests.is_empty() {
-            return [0u8; 32];
-        }
-        let tree = build_pat_tree(&digests, 0);
-        hash_root_envelope(tree.edge_prefix(), &tree.core_hash())
+        root.compute_root_hash()
     }
 
     pub fn prove_inclusion(root: &ArtRoot, target_key: &[u8]) -> MerkleProof {
-        let digests = sorted_digests(root);
-        assert!(!digests.is_empty(), "cannot prove inclusion in empty tree");
-        if digests.len() == 1 {
-            assert_eq!(digests[0].0.as_slice(), target_key, "key not present");
+        let Some(ref tree) = root.root else {
+            panic!("cannot prove inclusion in empty tree");
+        };
+        if let TrieNode::Leaf {
+            full_key,
+            edge_prefix,
+            ..
+        } = tree.as_ref()
+        {
+            assert_eq!(full_key.as_slice(), target_key, "key not present");
             return MerkleProof {
                 is_inclusion: true,
                 empty_tree: false,
                 single_entry: true,
                 target_key: target_key.to_vec(),
-                root_prefix: digests[0].0.clone(),
+                root_prefix: edge_prefix.clone(),
                 witness_key: Vec::new(),
                 witness_core_hash: [0u8; 32],
                 steps: Vec::new(),
             };
         }
 
-        let tree = build_pat_tree(&digests, 0);
         let mut steps = Vec::new();
-        Self::collect_inclusion_steps(&tree, target_key, 0, &mut steps);
+        Self::collect_inclusion_steps(tree, target_key, 0, &mut steps);
         MerkleProof {
             is_inclusion: true,
             empty_tree: false,
@@ -420,24 +560,27 @@ impl Merkleizer {
     }
 
     fn collect_inclusion_steps(
-        node: &PatNode,
+        node: &TrieNode,
         target: &[u8],
         depth: usize,
         steps: &mut Vec<MerkleProofStep>,
     ) {
         match node {
-            PatNode::Leaf { .. } => panic!("expected split node along inclusion path"),
-            PatNode::Split {
+            TrieNode::Leaf { .. } => panic!("expected split node along inclusion path"),
+            TrieNode::Split {
                 edge_prefix,
-                has_terminal,
-                terminal_hash,
+                terminal,
                 children,
                 ..
             } => {
                 let split_pos = depth + edge_prefix.len();
                 assert_eq!(&target[depth..split_pos], edge_prefix.as_slice());
+                let (has_terminal, terminal_hash) = match terminal {
+                    Some(t) => (true, t.hash()),
+                    None => (false, [0u8; 32]),
+                };
                 if target.len() == split_pos {
-                    assert!(*has_terminal, "target key not terminal at split");
+                    assert!(has_terminal, "target key not terminal at split");
                     let siblings = children
                         .iter()
                         .map(|(b, ch)| MerkleSibling {
@@ -450,17 +593,17 @@ impl Merkleizer {
                     steps.push(MerkleProofStep {
                         edge_prefix: edge_prefix.clone(),
                         has_terminal: true,
-                        terminal_hash: *terminal_hash,
+                        terminal_hash,
                         siblings,
                     });
                     return;
                 }
                 let branch = target[split_pos];
-                let mut siblings = Vec::new();
-                let mut next_child: Option<&PatNode> = None;
+                let mut siblings = Vec::with_capacity(children.len().saturating_sub(1));
+                let mut next_child: Option<&TrieNode> = None;
                 for (b, ch) in children {
                     if *b == branch {
-                        next_child = Some(ch);
+                        next_child = Some(ch.as_ref());
                     } else {
                         siblings.push(MerkleSibling {
                             branch_byte: *b,
@@ -472,8 +615,8 @@ impl Merkleizer {
                 }
                 steps.push(MerkleProofStep {
                     edge_prefix: edge_prefix.clone(),
-                    has_terminal: *has_terminal,
-                    terminal_hash: *terminal_hash,
+                    has_terminal,
+                    terminal_hash,
                     siblings,
                 });
                 let child = next_child.expect("target branch missing");
@@ -485,8 +628,7 @@ impl Merkleizer {
     }
 
     pub fn prove_non_inclusion(root: &ArtRoot, target_key: &[u8]) -> MerkleProof {
-        let digests = sorted_digests(root);
-        if digests.is_empty() {
+        let Some(ref tree) = root.root else {
             return MerkleProof {
                 is_inclusion: false,
                 empty_tree: true,
@@ -494,27 +636,31 @@ impl Merkleizer {
                 target_key: target_key.to_vec(),
                 ..Default::default()
             };
-        }
-        if digests.len() == 1 {
-            assert_ne!(digests[0].0.as_slice(), target_key, "key exists");
+        };
+        if let TrieNode::Leaf {
+            full_key,
+            edge_prefix,
+            ..
+        } = tree.as_ref()
+        {
+            assert_ne!(full_key.as_slice(), target_key, "key exists");
             return MerkleProof {
                 is_inclusion: false,
                 empty_tree: false,
                 single_entry: true,
                 target_key: target_key.to_vec(),
-                root_prefix: digests[0].0.clone(),
-                witness_key: digests[0].0.clone(),
-                witness_core_hash: digests[0].1,
+                root_prefix: edge_prefix.clone(),
+                witness_key: full_key.clone(),
+                witness_core_hash: tree.core_hash(),
                 steps: Vec::new(),
             };
         }
 
-        let tree = build_pat_tree(&digests, 0);
         let mut steps = Vec::new();
         let mut witness_key = Vec::new();
         let mut witness_core_hash = [0u8; 32];
         Self::collect_non_inclusion(
-            &tree,
+            tree,
             target_key,
             0,
             &mut steps,
@@ -534,7 +680,7 @@ impl Merkleizer {
     }
 
     fn collect_non_inclusion(
-        node: &PatNode,
+        node: &TrieNode,
         target: &[u8],
         depth: usize,
         steps: &mut Vec<MerkleProofStep>,
@@ -542,23 +688,22 @@ impl Merkleizer {
         witness_core_hash: &mut Checksum256,
     ) {
         match node {
-            PatNode::Leaf {
-                full_key,
-                entry_hash,
-                ..
-            } => {
+            TrieNode::Leaf { full_key, .. } => {
                 assert_ne!(full_key.as_slice(), target);
                 *witness_key = full_key.clone();
-                *witness_core_hash = *entry_hash;
+                *witness_core_hash = node.core_hash();
             }
-            PatNode::Split {
+            TrieNode::Split {
                 edge_prefix,
-                has_terminal,
-                terminal_hash,
+                terminal,
                 children,
                 ..
             } => {
                 let split_pos = depth + edge_prefix.len();
+                let (has_terminal, terminal_hash) = match terminal {
+                    Some(t) => (true, t.hash()),
+                    None => (false, [0u8; 32]),
+                };
                 let all_siblings: Vec<MerkleSibling> = children
                     .iter()
                     .map(|(b, ch)| MerkleSibling {
@@ -572,14 +717,14 @@ impl Merkleizer {
                 if target.len() < split_pos || &target[depth..split_pos] != edge_prefix.as_slice() {
                     steps.push(MerkleProofStep {
                         edge_prefix: edge_prefix.clone(),
-                        has_terminal: *has_terminal,
-                        terminal_hash: *terminal_hash,
+                        has_terminal,
+                        terminal_hash,
                         siblings: all_siblings,
                     });
                     return;
                 }
                 if target.len() == split_pos {
-                    assert!(!*has_terminal, "target key exists as terminal");
+                    assert!(!has_terminal, "target key exists as terminal");
                     steps.push(MerkleProofStep {
                         edge_prefix: edge_prefix.clone(),
                         has_terminal: false,
@@ -589,11 +734,11 @@ impl Merkleizer {
                     return;
                 }
                 let branch = target[split_pos];
-                let mut found: Option<&PatNode> = None;
-                let mut rest = Vec::new();
+                let mut found: Option<&TrieNode> = None;
+                let mut rest = Vec::with_capacity(children.len());
                 for (b, ch) in children {
                     if *b == branch {
-                        found = Some(ch);
+                        found = Some(ch.as_ref());
                     } else {
                         rest.push(MerkleSibling {
                             branch_byte: *b,
@@ -607,16 +752,16 @@ impl Merkleizer {
                     None => {
                         steps.push(MerkleProofStep {
                             edge_prefix: edge_prefix.clone(),
-                            has_terminal: *has_terminal,
-                            terminal_hash: *terminal_hash,
+                            has_terminal,
+                            terminal_hash,
                             siblings: all_siblings,
                         });
                     }
                     Some(child) => {
                         steps.push(MerkleProofStep {
                             edge_prefix: edge_prefix.clone(),
-                            has_terminal: *has_terminal,
-                            terminal_hash: *terminal_hash,
+                            has_terminal,
+                            terminal_hash,
                             siblings: rest,
                         });
                         Self::collect_non_inclusion(
@@ -639,9 +784,7 @@ impl Merkleizer {
         upper_key: &[u8],
         limit: usize,
     ) -> RangeProof {
-        let all_entries = root.entries_vec();
-        let digests = sorted_digests(root);
-        if digests.is_empty() {
+        let Some(ref tree) = root.root else {
             return RangeProof {
                 lower_key: lower_key.to_vec(),
                 upper_key: upper_key.to_vec(),
@@ -649,12 +792,11 @@ impl Merkleizer {
                 empty_tree: true,
                 ..Default::default()
             };
-        }
+        };
 
-        let in_range: Vec<_> = all_entries
-            .iter()
-            .filter(|(k, _)| !leaf_outside_range(k, lower_key, upper_key))
-            .collect();
+        let max_collect = if limit > 0 { limit + 1 } else { 0 };
+        let mut in_range = Vec::new();
+        collect_range_entries(tree, &[], lower_key, upper_key, max_collect, &mut in_range);
 
         let (selected, has_more, next_entry) = if limit > 0 && in_range.len() > limit {
             (&in_range[..limit], true, Some(in_range[limit]))
@@ -664,29 +806,24 @@ impl Merkleizer {
 
         let entries: Vec<RangeProofEntry> = selected
             .iter()
-            .map(|(k, v)| RangeProofEntry {
-                key: k.clone(),
+            .map(|(k, v, eh)| RangeProofEntry {
+                key: k.to_vec(),
                 value_tag: v.tag,
                 value: v.bytes.clone(),
                 value_redacted: false,
-                entry_hash: hash_entry(k, v.tag, &v.bytes),
+                entry_hash: *eh,
             })
             .collect();
 
-        let (eff_upper, next_key, next_entry_hash) = if let Some((nk, nv)) = next_entry {
-            (
-                key_successor(nk),
-                nk.clone(),
-                hash_entry(nk, nv.tag, &nv.bytes),
-            )
+        let (eff_upper, next_key, next_entry_hash) = if let Some((nk, _, neh)) = next_entry {
+            (key_successor(nk), nk.to_vec(), neh)
         } else {
             (upper_key.to_vec(), Vec::new(), [0u8; 32])
         };
 
-        let tree = build_pat_tree(&digests, 0);
-        if digests.len() == 1 {
+        if let TrieNode::Leaf { full_key, .. } = tree.as_ref() {
             let root_core = tree.core_hash();
-            let outside = leaf_outside_range(&digests[0].0, lower_key, &eff_upper);
+            let outside = leaf_outside_range(full_key, lower_key, &eff_upper);
             return RangeProof {
                 lower_key: lower_key.to_vec(),
                 upper_key: upper_key.to_vec(),
@@ -722,7 +859,7 @@ impl Merkleizer {
             };
         }
 
-        let root_node = Self::build_range_node(&tree, &[], lower_key, &eff_upper);
+        let root_node = Self::build_range_node(tree, &[], lower_key, &eff_upper);
         RangeProof {
             lower_key: lower_key.to_vec(),
             upper_key: upper_key.to_vec(),
@@ -741,7 +878,7 @@ impl Merkleizer {
     }
 
     fn build_range_node(
-        node: &PatNode,
+        node: &TrieNode,
         prefix_before: &[u8],
         lower: &[u8],
         upper: &[u8],
@@ -755,12 +892,10 @@ impl Merkleizer {
         }
 
         match node {
-            PatNode::Leaf { .. } => None,
-            PatNode::Split {
+            TrieNode::Leaf { .. } => None,
+            TrieNode::Split {
                 edge_prefix,
-                has_terminal,
-                terminal_key,
-                terminal_hash,
+                terminal,
                 children,
                 ..
             } => {
@@ -771,17 +906,21 @@ impl Merkleizer {
                     pruned_siblings: Vec::new(),
                     expanded_children: Vec::new(),
                 };
-                if *has_terminal && leaf_outside_range(terminal_key, lower, upper) {
-                    rnode.has_pruned_terminal = true;
-                    rnode.pruned_terminal_hash = *terminal_hash;
+                if let Some(term) = terminal {
+                    if leaf_outside_range(&term.full_key, lower, upper) {
+                        rnode.has_pruned_terminal = true;
+                        rnode.pruned_terminal_hash = term.hash();
+                    }
                 }
                 for (b, ch) in children {
                     let mut child_prefix = full_prefix.clone();
                     child_prefix.push(*b);
                     child_prefix.extend_from_slice(ch.edge_prefix());
-                    let outside = match ch {
-                        PatNode::Leaf { full_key, .. } => leaf_outside_range(full_key, lower, upper),
-                        PatNode::Split { .. } => subtree_outside_range(&child_prefix, lower, upper),
+                    let outside = match ch.as_ref() {
+                        TrieNode::Leaf { full_key, .. } => {
+                            leaf_outside_range(full_key, lower, upper)
+                        }
+                        TrieNode::Split { .. } => subtree_outside_range(&child_prefix, lower, upper),
                     };
                     if outside {
                         rnode.pruned_siblings.push(MerkleSibling {
@@ -791,7 +930,7 @@ impl Merkleizer {
                             core_hash: ch.core_hash(),
                         });
                     } else if !subtree_fully_inside_range(&child_prefix, lower, upper) {
-                        if let PatNode::Split { .. } = ch {
+                        if let TrieNode::Split { .. } = ch.as_ref() {
                             let mut next_before = full_prefix.clone();
                             next_before.push(*b);
                             if let Some(sub) =
@@ -813,63 +952,24 @@ impl Merkleizer {
         anchor: BlockHeaderAnchor,
     ) -> AnchoredDiffProof {
         let pre_state_root = Self::compute_root(pre_root);
-        let pre_digests = sorted_digests(pre_root);
-        let pre_entries = pre_root.entries_vec();
-        let post_entries = post_root.entries_vec();
-
-        // Compute minimal sorted mutations
         let mut mutations = Vec::new();
-        let mut i = 0;
-        let mut j = 0;
-        while i < pre_entries.len() || j < post_entries.len() {
-            if j == post_entries.len()
-                || (i < pre_entries.len() && pre_entries[i].0 < post_entries[j].0)
-            {
-                let (ref k, ref v) = pre_entries[i];
-                mutations.push(DiffMutation {
-                    op: DiffOp::Remove,
-                    key: k.clone(),
-                    value_tag: v.tag,
-                    value: Vec::new(),
-                    value_redacted: false,
-                    entry_hash: [0u8; 32],
-                });
-                i += 1;
-            } else if i == pre_entries.len() || post_entries[j].0 < pre_entries[i].0 {
-                let (ref k, ref v) = post_entries[j];
-                mutations.push(DiffMutation {
-                    op: DiffOp::Upsert,
-                    key: k.clone(),
-                    value_tag: v.tag,
-                    value: v.bytes.clone(),
-                    value_redacted: false,
-                    entry_hash: hash_entry(k, v.tag, &v.bytes),
-                });
-                j += 1;
-            } else {
-                let (ref k, ref pv) = pre_entries[i];
-                let (_, ref qv) = post_entries[j];
-                if pv.tag != qv.tag || pv.bytes != qv.bytes {
-                    mutations.push(DiffMutation {
-                        op: DiffOp::Upsert,
-                        key: k.clone(),
-                        value_tag: qv.tag,
-                        value: qv.bytes.clone(),
-                        value_redacted: false,
-                        entry_hash: hash_entry(k, qv.tag, &qv.bytes),
-                    });
-                }
-                i += 1;
-                j += 1;
+        match (&pre_root.root, &post_root.root) {
+            (None, None) => {}
+            (None, Some(post_node)) => {
+                collect_all_entries_as_mutations(post_node, DiffOp::Upsert, &mut mutations);
+            }
+            (Some(pre_node), None) => {
+                collect_all_entries_as_mutations(pre_node, DiffOp::Remove, &mut mutations);
+            }
+            (Some(pre_node), Some(post_node)) => {
+                diff_nodes(pre_node, post_node, &mut mutations);
             }
         }
 
         let mut_keys: Vec<&[u8]> = mutations.iter().map(|m| m.key.as_slice()).collect();
-        let pre_skeleton = if pre_digests.is_empty() {
-            DiffProofNode::default()
-        } else {
-            let pre_tree = build_pat_tree(&pre_digests, 0);
-            Self::build_diff_skeleton(&pre_tree, &[], &mut_keys)
+        let pre_skeleton = match &pre_root.root {
+            None => DiffProofNode::default(),
+            Some(pre_tree) => Self::build_diff_skeleton(pre_tree, &[], &mut_keys),
         };
 
         AnchoredDiffProof {
@@ -884,7 +984,7 @@ impl Merkleizer {
     }
 
     fn build_diff_skeleton(
-        node: &PatNode,
+        node: &TrieNode,
         prefix_before: &[u8],
         mut_keys: &[&[u8]],
     ) -> DiffProofNode {
@@ -892,38 +992,37 @@ impl Merkleizer {
         full_prefix.extend_from_slice(prefix_before);
         full_prefix.extend_from_slice(node.edge_prefix());
 
-        let touches = mut_keys.iter().any(|k| k.starts_with(&full_prefix));
+        let idx = mut_keys.partition_point(|k| *k < full_prefix.as_slice());
+        let touches = idx < mut_keys.len() && mut_keys[idx].starts_with(&full_prefix);
         match node {
-            PatNode::Leaf {
-                edge_prefix,
-                entry_hash,
-                ..
-            } => DiffProofNode {
+            TrieNode::Leaf { edge_prefix, .. } => DiffProofNode {
                 kind: DiffProofNodeKind::Leaf,
                 edge_prefix: edge_prefix.clone(),
-                core_hash: *entry_hash,
+                core_hash: node.core_hash(),
                 has_terminal: false,
                 terminal_hash: [0u8; 32],
                 children: Vec::new(),
             },
-            PatNode::Split {
+            TrieNode::Split {
                 edge_prefix,
-                has_terminal,
-                terminal_hash,
+                terminal,
                 children,
-                core_hash,
                 ..
             } => {
                 if !touches {
                     return DiffProofNode {
                         kind: DiffProofNodeKind::Opaque,
                         edge_prefix: edge_prefix.clone(),
-                        core_hash: *core_hash,
+                        core_hash: node.core_hash(),
                         has_terminal: false,
                         terminal_hash: [0u8; 32],
                         children: Vec::new(),
                     };
                 }
+                let (has_terminal, terminal_hash) = match terminal {
+                    Some(t) => (true, t.hash()),
+                    None => (false, [0u8; 32]),
+                };
                 let mut diff_children = Vec::with_capacity(children.len());
                 for (b, ch) in children {
                     let mut next_before = full_prefix.clone();
@@ -938,11 +1037,89 @@ impl Merkleizer {
                     kind: DiffProofNodeKind::Split,
                     edge_prefix: edge_prefix.clone(),
                     core_hash: [0u8; 32],
-                    has_terminal: *has_terminal,
-                    terminal_hash: *terminal_hash,
+                    has_terminal,
+                    terminal_hash,
                     children: diff_children,
                 }
             }
         }
     }
+}
+
+pub const CHUNK_DOMAIN_LEAF: u8 = 0x10;
+pub const CHUNK_DOMAIN_INTERNAL: u8 = 0x11;
+pub const CHUNK_DOMAIN_ROOT: u8 = 0x12;
+
+fn hash_chunk_leaf(chunk_index: u64, data: &[u8]) -> Checksum256 {
+    let mut h = Sha256::new();
+    h.update([CHUNK_DOMAIN_LEAF]);
+    h.update(chunk_index.to_le_bytes());
+    h.update((data.len() as u32).to_le_bytes());
+    h.update(data);
+    sha256_finish(h)
+}
+
+/// Parallel chunked SHA-256 Merkle root over a large snapshot payload using stock
+/// `sha2` (hardware SHA-NI via `cpufeatures`) and `std::thread::scope`.
+pub fn chunked_sha256_root(data: &[u8], chunk_bytes: usize, worker_threads: usize) -> Checksum256 {
+    let chunk_size = chunk_bytes.max(4096);
+    if data.is_empty() {
+        let mut h = Sha256::new();
+        h.update([CHUNK_DOMAIN_ROOT]);
+        h.update(0u64.to_le_bytes());
+        h.update([0u8; 32]);
+        return sha256_finish(h);
+    }
+    let chunks: Vec<&[u8]> = data.chunks(chunk_size).collect();
+    let workers = worker_threads.clamp(1, 16);
+    let mut level: Vec<Checksum256> = if workers == 1 || data.len() < 512 * 1024 || chunks.len() < 4
+    {
+        chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| hash_chunk_leaf(idx as u64, ch))
+            .collect()
+    } else {
+        let per_worker = chunks.len().div_ceil(workers);
+        let mut out = Vec::with_capacity(chunks.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (w_idx, slice) in chunks.chunks(per_worker).enumerate() {
+                let base = (w_idx * per_worker) as u64;
+                handles.push(s.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ch)| hash_chunk_leaf(base + i as u64, ch))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for h in handles {
+                out.extend(h.join().unwrap());
+            }
+        });
+        out
+    };
+
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let mut h = Sha256::new();
+            h.update([CHUNK_DOMAIN_INTERNAL]);
+            h.update(pair[0]);
+            if pair.len() == 2 {
+                h.update(pair[1]);
+            } else {
+                h.update(pair[0]);
+            }
+            next.push(sha256_finish(h));
+        }
+        level = next;
+    }
+
+    let mut root_h = Sha256::new();
+    root_h.update([CHUNK_DOMAIN_ROOT]);
+    root_h.update((data.len() as u64).to_le_bytes());
+    root_h.update(level[0]);
+    sha256_finish(root_h)
 }
