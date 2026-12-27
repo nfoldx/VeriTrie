@@ -2,18 +2,36 @@
 name = "veritrie"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.75"
 license = "MIT OR Apache-2.0"
-description = "Verifiable COW-ART storage engine with SAL/DWAL, ExitCritical pinning, and veritrie.{state,range,diff}_proof.v1"
+description = "Verifiable COW-ART storage engine with SAL/DWAL, ExitCritical pinning, and veritrie.{state,diff}_proof.v1"
+repository = "https://github.com/nfoldx/VeriTrie"
+homepage = "https://github.com/nfoldx/VeriTrie"
+readme = "README.md"
+keywords = ["merkle", "trie", "storage", "verifiable", "database"]
+categories = ["data-structures", "database-implementations", "cryptography"]
+exclude = [
+    "CMakeLists.txt",
+    "PROVENANCE.md",
+    "fuzz/",
+    "include/",
+    "src/*.cpp",
+    "src/detail/",
+    "test/",
+    "tools/",
+]
 
 [dependencies]
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", default-features = false }
-veripack = { path = "../veripack/rust/veripack", optional = true }
+veripack = { version = "0.1.0", path = "../VeriPack/rust/veripack", optional = true }
 
 [features]
-default = ["veripack"]
+default = ["veripack", "proof-json"]
 veripack = ["dep:veripack"]
+proof-json = ["dep:serde_json"]
 
 [[bin]]
 name = "veritrie-proof-tool"
 path = "src/bin/veritrie_proof_tool.rs"
+required-features = ["proof-json"]

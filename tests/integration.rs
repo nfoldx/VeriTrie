@@ -1,5 +1,8 @@
-use veritrie::{ArtRoot, CowArt, Merkleizer, SalConfig, SegmentAllocator, ValueTag};
+#[cfg(feature = "veripack")]
+use veritrie::ValueTag;
+use veritrie::{ArtRoot, CowArt, Merkleizer, SalConfig, SegmentAllocator};
 
+#[cfg(feature = "veripack")]
 #[test]
 fn veripack_leaf_roundtrip_and_merkle_root_determinism() {
     let art = CowArt::new();

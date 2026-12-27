@@ -8,6 +8,7 @@ pub mod dax_extent;
 pub mod dwal;
 pub mod merkle;
 pub mod pinned_handle;
+#[cfg(feature = "proof-json")]
 pub mod proof_json;
 pub mod sal;
 
@@ -25,6 +26,7 @@ pub use merkle::{
     PROOF_VERSION, RANGE_PROOF_VERSION,
 };
 pub use pinned_handle::{PinLane, PinnedHandle, PinnedStatePool};
+#[cfg(feature = "proof-json")]
 pub use proof_json::{
     anchored_diff_proof_to_json, anchored_proof_to_json, anchored_range_proof_to_json,
     bytes_to_hex, checksum_to_hex, hex_to_bytes, hex_to_checksum,
