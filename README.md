@@ -74,14 +74,15 @@ flowchart LR
 
 ---
 
-## Hermetic Incubation Guidance for Upstream `psibase` Refactorings
+## Position in the nFold Verifiable Core
 
-If evaluating large upstream `psibase` shifts, apply the same **hermetic in-tree incubation** discipline used for `VeriTrie`:
+**VeriTrie** is the storage and cryptographic proof pillar of the [`nfoldx`](https://github.com/nfoldx) Verifiable Core, composed alongside two hermetic sibling primitives inside [`nfoldx/muabase`](https://github.com/nfoldx/muabase) (`muanode`):
 
-1. **`PSSZ` replacing Fracpack across ~569 files (`psibase` #2251): Defer.**
-   Fracpack is woven into Muabase's compiled Wasm services, client `psio` types, `rust/muabase_core`, `sdk/headless-sdk`, and schema validators (`node --test tools/test-*.mjs`). Adopting `#2251` wholesale adds massive churn with little safety or throughput benefit over optimizing storage and execution behind stable boundaries. If serialization work is ever pursued, incubate `libraries/pssz` standalone without altering protocol ABIs first.
-2. **`psizam` + forked Wasmtime replacing `eos-vm` (`psibase` #2249): Prefer stock `libwasmtime` behind `psibase::ExecutionContext`.**
-   Keep `eos-vm` today for deterministic execution parity across `psitest` and production nodes. If native JIT execution performance is needed later, incubate a hermetic backend against upstream `libwasmtime` (avoiding a long-lived compiler fork unless deterministic instruction-counting gaps cannot be closed cleanly) behind `ExecutionContext`, gating rollout on bit-for-bit differential parity against all `eos-vm` service suites.
+- **[`nfoldx/VeriPack`](https://github.com/nfoldx/VeriPack):** Canonical, float-free wire/storage codec and 32-byte chunked SHA-256 field proofs (`veripack.schema.v1`), used via `CowArt::upsert_veripack` / `get_veripack`.
+- **[`nfoldx/VeriVM`](https://github.com/nfoldx/VeriVM):** Deterministic, float-free metered Wasm runtime wrapping stock `wasmtime` (fast path) and stock `wasmi` (fraud-proof oracle) with matching `Standard` / `ExitCritical` isolation lanes.
+- **Outer Trust Tiers (`mua-*`):** `muanode` streams `veritrie.state_proof.v1` and `veritrie.diff_proof.v1` out to `mua-watch` (Falsifiable), `mua-attest` (Attested), `mua-replica` (Auditable), and `mua-edge` (Async/Opaque)—preserving continuous verifiability from `dev` through `anchored`, `witnessed`, and `federated` modes.
+
+VeriTrie itself remains **100% hermetic**: zero coupling to `psibase`, `psio`, `verivm`, or application-domain logic.
 
 ---
 
