@@ -1233,6 +1233,602 @@ impl Merkleizer {
             }
         }
     }
+
+    /// Offline cryptographic verifier for `veritrie.diff_proof.v1`.
+    ///
+    /// Verifies that `pre_skeleton` hashes to `pre_state_root`, applies all
+    /// `mutations` strictly in ascending key order without descending into any
+    /// `Opaque` subtree, and verifies that the resulting tree hashes to
+    /// `anchor.state_root`.
+    pub fn verify_diff_proof(anchored: &AnchoredDiffProof) -> bool {
+        if anchored.version != DIFF_PROOF_VERSION {
+            return false;
+        }
+        let p = &anchored.proof;
+        if diff_node_root_hash(&p.pre_skeleton) != Some(p.pre_state_root) {
+            return false;
+        }
+
+        let mut cur = p.pre_skeleton.clone();
+        let mut prev_key: Option<&[u8]> = None;
+        for m in &p.mutations {
+            if let Some(pk) = prev_key {
+                if m.key.as_slice() <= pk {
+                    return false;
+                }
+            }
+            prev_key = Some(m.key.as_slice());
+
+            cur = match m.op {
+                DiffOp::Upsert => {
+                    let eh = if m.value_redacted {
+                        if m.entry_hash == [0u8; 32] {
+                            return false;
+                        }
+                        m.entry_hash
+                    } else {
+                        let computed = hash_entry(&m.key, m.value_tag, &m.value);
+                        if m.entry_hash != [0u8; 32] && m.entry_hash != computed {
+                            return false;
+                        }
+                        computed
+                    };
+                    let Some(next) = diff_upsert(cur, &m.key, 0, eh) else {
+                        return false;
+                    };
+                    next
+                }
+                DiffOp::Remove => {
+                    let Some(next) = diff_remove(cur, &m.key, 0) else {
+                        return false;
+                    };
+                    next
+                }
+            };
+        }
+
+        diff_node_root_hash(&cur) == Some(anchored.anchor.state_root)
+    }
+
+    /// Offline cryptographic verifier for `veritrie.range_proof.v1` covering
+    /// omission-resistant ordered completeness, pagination (`has_more` / `next_key`),
+    /// empty/single-entry/pruned roots, and `value_redacted` entries.
+    pub fn verify_range_proof(anchored: &AnchoredRangeProof) -> bool {
+        if anchored.version != RANGE_PROOF_VERSION {
+            return false;
+        }
+        let p = &anchored.proof;
+
+        // Validate entry ordering, bounds, and hashes
+        let mut items: Vec<(&[u8], Checksum256)> = Vec::with_capacity(p.entries.len() + 1);
+        for (i, e) in p.entries.iter().enumerate() {
+            if i > 0 && e.key <= p.entries[i - 1].key {
+                return false;
+            }
+            if leaf_outside_range(&e.key, &p.lower_key, &p.upper_key) {
+                return false;
+            }
+            let eh = if e.value_redacted {
+                if e.entry_hash == [0u8; 32] {
+                    return false;
+                }
+                e.entry_hash
+            } else {
+                let computed = hash_entry(&e.key, e.value_tag, &e.value);
+                if e.entry_hash != [0u8; 32] && e.entry_hash != computed {
+                    return false;
+                }
+                computed
+            };
+            items.push((e.key.as_slice(), eh));
+        }
+
+        let eff_upper = if p.has_more {
+            if p.limit == 0 || p.entries.len() != p.limit || p.next_key.is_empty() || p.next_entry_hash == [0u8; 32] {
+                return false;
+            }
+            if let Some(last) = p.entries.last() {
+                if p.next_key <= last.key {
+                    return false;
+                }
+            }
+            if leaf_outside_range(&p.next_key, &p.lower_key, &p.upper_key) {
+                return false;
+            }
+            items.push((p.next_key.as_slice(), p.next_entry_hash));
+            key_successor(&p.next_key)
+        } else {
+            if p.limit > 0 && p.entries.len() > p.limit {
+                return false;
+            }
+            p.upper_key.clone()
+        };
+
+        if p.empty_tree {
+            return items.is_empty()
+                && !p.single_entry
+                && !p.has_more
+                && p.root_node.is_none()
+                && anchored.anchor.state_root == [0u8; 32];
+        }
+
+        if p.single_entry {
+            if p.root_node.is_some() {
+                return false;
+            }
+            return if p.pruned_root {
+                items.is_empty()
+                    && leaf_outside_range(&p.root_prefix, &p.lower_key, &eff_upper)
+                    && hash_root_envelope(&p.root_prefix, &p.root_core_hash)
+                        == anchored.anchor.state_root
+            } else {
+                items.len() == 1
+                    && items[0].0 == p.root_prefix.as_slice()
+                    && hash_root_envelope(&p.root_prefix, &items[0].1) == anchored.anchor.state_root
+            };
+        }
+
+        if p.pruned_root {
+            return items.is_empty()
+                && p.root_node.is_none()
+                && subtree_outside_range(&p.root_prefix, &p.lower_key, &eff_upper)
+                && hash_root_envelope(&p.root_prefix, &p.root_core_hash)
+                    == anchored.anchor.state_root;
+        }
+
+        match &p.root_node {
+            Some(rnode) => {
+                if rnode.edge_prefix != p.root_prefix {
+                    return false;
+                }
+                let Some(core) =
+                    verify_range_node(rnode, &[], &items, &p.lower_key, &eff_upper)
+                else {
+                    return false;
+                };
+                hash_root_envelope(&p.root_prefix, &core) == anchored.anchor.state_root
+            }
+            None => {
+                if !subtree_fully_inside_range(&p.root_prefix, &p.lower_key, &eff_upper) {
+                    return false;
+                }
+                let Some((_, edge, core)) = build_in_range_subtree(&items, 0) else {
+                    return false;
+                };
+                edge == p.root_prefix
+                    && hash_root_envelope(&p.root_prefix, &core) == anchored.anchor.state_root
+            }
+        }
+    }
+}
+
+fn diff_lcp(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn hash_diff_node_core(node: &DiffProofNode) -> Option<Checksum256> {
+    match node.kind {
+        DiffProofNodeKind::Empty => None,
+        DiffProofNodeKind::Leaf | DiffProofNodeKind::Opaque => Some(node.core_hash),
+        DiffProofNodeKind::Split => {
+            if !node
+                .children
+                .windows(2)
+                .all(|w| w[0].branch_byte < w[1].branch_byte)
+            {
+                return None;
+            }
+            let mut sibs = Vec::with_capacity(node.children.len());
+            for ch in &node.children {
+                let core = hash_diff_node_core(&ch.node)?;
+                sibs.push(MerkleSibling {
+                    branch_byte: ch.branch_byte,
+                    is_leaf: ch.node.kind == DiffProofNodeKind::Leaf,
+                    edge_prefix: ch.node.edge_prefix.clone(),
+                    core_hash: core,
+                });
+            }
+            Some(hash_split_core(node.has_terminal, &node.terminal_hash, &sibs))
+        }
+    }
+}
+
+fn diff_node_root_hash(node: &DiffProofNode) -> Option<Checksum256> {
+    if node.kind == DiffProofNodeKind::Empty {
+        return Some([0u8; 32]);
+    }
+    let core = hash_diff_node_core(node)?;
+    Some(hash_root_envelope(&node.edge_prefix, &core))
+}
+
+fn diff_upsert(
+    mut node: DiffProofNode,
+    key: &[u8],
+    depth: usize,
+    entry_hash: Checksum256,
+) -> Option<DiffProofNode> {
+    let rem = &key[depth..];
+    match node.kind {
+        DiffProofNodeKind::Empty => Some(DiffProofNode {
+            kind: DiffProofNodeKind::Leaf,
+            edge_prefix: rem.to_vec(),
+            core_hash: entry_hash,
+            has_terminal: false,
+            terminal_hash: [0u8; 32],
+            children: Vec::new(),
+        }),
+        DiffProofNodeKind::Leaf => {
+            if rem == node.edge_prefix.as_slice() {
+                node.core_hash = entry_hash;
+                return Some(node);
+            }
+            let lcp = diff_lcp(rem, &node.edge_prefix);
+            let shared = rem[..lcp].to_vec();
+            let old_rem = node.edge_prefix[lcp..].to_vec();
+            let new_rem = rem[lcp..].to_vec();
+            let mut children = Vec::new();
+            let mut has_terminal = false;
+            let mut terminal_hash = [0u8; 32];
+            if old_rem.is_empty() {
+                has_terminal = true;
+                terminal_hash = node.core_hash;
+            } else {
+                children.push(DiffProofChild {
+                    branch_byte: old_rem[0],
+                    node: Box::new(DiffProofNode {
+                        kind: DiffProofNodeKind::Leaf,
+                        edge_prefix: old_rem[1..].to_vec(),
+                        core_hash: node.core_hash,
+                        has_terminal: false,
+                        terminal_hash: [0u8; 32],
+                        children: Vec::new(),
+                    }),
+                });
+            }
+            if new_rem.is_empty() {
+                has_terminal = true;
+                terminal_hash = entry_hash;
+            } else {
+                children.push(DiffProofChild {
+                    branch_byte: new_rem[0],
+                    node: Box::new(DiffProofNode {
+                        kind: DiffProofNodeKind::Leaf,
+                        edge_prefix: new_rem[1..].to_vec(),
+                        core_hash: entry_hash,
+                        has_terminal: false,
+                        terminal_hash: [0u8; 32],
+                        children: Vec::new(),
+                    }),
+                });
+            }
+            children.sort_by_key(|c| c.branch_byte);
+            Some(DiffProofNode {
+                kind: DiffProofNodeKind::Split,
+                edge_prefix: shared,
+                core_hash: [0u8; 32],
+                has_terminal,
+                terminal_hash,
+                children,
+            })
+        }
+        DiffProofNodeKind::Opaque => {
+            let lcp = diff_lcp(rem, &node.edge_prefix);
+            if lcp == node.edge_prefix.len() {
+                // Mutation would descend into an opaque subtree — invalid skeleton
+                return None;
+            }
+            let shared = rem[..lcp].to_vec();
+            let old_branch = node.edge_prefix[lcp];
+            let old_suffix = node.edge_prefix[lcp + 1..].to_vec();
+            let mut children = vec![DiffProofChild {
+                branch_byte: old_branch,
+                node: Box::new(DiffProofNode {
+                    kind: DiffProofNodeKind::Opaque,
+                    edge_prefix: old_suffix,
+                    core_hash: node.core_hash,
+                    has_terminal: false,
+                    terminal_hash: [0u8; 32],
+                    children: Vec::new(),
+                }),
+            }];
+            let (has_terminal, terminal_hash) = if lcp == rem.len() {
+                (true, entry_hash)
+            } else {
+                children.push(DiffProofChild {
+                    branch_byte: rem[lcp],
+                    node: Box::new(DiffProofNode {
+                        kind: DiffProofNodeKind::Leaf,
+                        edge_prefix: rem[lcp + 1..].to_vec(),
+                        core_hash: entry_hash,
+                        has_terminal: false,
+                        terminal_hash: [0u8; 32],
+                        children: Vec::new(),
+                    }),
+                });
+                (false, [0u8; 32])
+            };
+            children.sort_by_key(|c| c.branch_byte);
+            Some(DiffProofNode {
+                kind: DiffProofNodeKind::Split,
+                edge_prefix: shared,
+                core_hash: [0u8; 32],
+                has_terminal,
+                terminal_hash,
+                children,
+            })
+        }
+        DiffProofNodeKind::Split => {
+            let lcp = diff_lcp(rem, &node.edge_prefix);
+            if lcp < node.edge_prefix.len() {
+                let shared = rem[..lcp].to_vec();
+                let old_branch = node.edge_prefix[lcp];
+                node.edge_prefix = node.edge_prefix[lcp + 1..].to_vec();
+                let mut children = vec![DiffProofChild {
+                    branch_byte: old_branch,
+                    node: Box::new(node),
+                }];
+                let (has_terminal, terminal_hash) = if lcp == rem.len() {
+                    (true, entry_hash)
+                } else {
+                    children.push(DiffProofChild {
+                        branch_byte: rem[lcp],
+                        node: Box::new(DiffProofNode {
+                            kind: DiffProofNodeKind::Leaf,
+                            edge_prefix: rem[lcp + 1..].to_vec(),
+                            core_hash: entry_hash,
+                            has_terminal: false,
+                            terminal_hash: [0u8; 32],
+                            children: Vec::new(),
+                        }),
+                    });
+                    (false, [0u8; 32])
+                };
+                children.sort_by_key(|c| c.branch_byte);
+                return Some(DiffProofNode {
+                    kind: DiffProofNodeKind::Split,
+                    edge_prefix: shared,
+                    core_hash: [0u8; 32],
+                    has_terminal,
+                    terminal_hash,
+                    children,
+                });
+            }
+            if lcp == rem.len() {
+                node.has_terminal = true;
+                node.terminal_hash = entry_hash;
+                return Some(node);
+            }
+            let branch = rem[lcp];
+            let next_depth = depth + lcp + 1;
+            if let Some(pos) = node.children.iter().position(|c| c.branch_byte == branch) {
+                let existing = *node.children[pos].node.clone();
+                let updated = diff_upsert(existing, key, next_depth, entry_hash)?;
+                node.children[pos].node = Box::new(updated);
+            } else {
+                node.children.push(DiffProofChild {
+                    branch_byte: branch,
+                    node: Box::new(DiffProofNode {
+                        kind: DiffProofNodeKind::Leaf,
+                        edge_prefix: key[next_depth..].to_vec(),
+                        core_hash: entry_hash,
+                        has_terminal: false,
+                        terminal_hash: [0u8; 32],
+                        children: Vec::new(),
+                    }),
+                });
+                node.children.sort_by_key(|c| c.branch_byte);
+            }
+            Some(node)
+        }
+    }
+}
+
+fn diff_remove(mut node: DiffProofNode, key: &[u8], depth: usize) -> Option<DiffProofNode> {
+    let rem = &key[depth..];
+    match node.kind {
+        DiffProofNodeKind::Empty | DiffProofNodeKind::Opaque => None,
+        DiffProofNodeKind::Leaf => {
+            if rem == node.edge_prefix.as_slice() {
+                Some(DiffProofNode::default())
+            } else {
+                None
+            }
+        }
+        DiffProofNodeKind::Split => {
+            if rem.len() < node.edge_prefix.len() || &rem[..node.edge_prefix.len()] != node.edge_prefix.as_slice() {
+                return None;
+            }
+            let lcp = node.edge_prefix.len();
+            if rem.len() == lcp {
+                if !node.has_terminal {
+                    return None;
+                }
+                node.has_terminal = false;
+                node.terminal_hash = [0u8; 32];
+            } else {
+                let branch = rem[lcp];
+                let pos = node.children.iter().position(|c| c.branch_byte == branch)?;
+                let existing = *node.children[pos].node.clone();
+                let updated = diff_remove(existing, key, depth + lcp + 1)?;
+                if updated.kind == DiffProofNodeKind::Empty {
+                    node.children.remove(pos);
+                } else {
+                    node.children[pos].node = Box::new(updated);
+                }
+            }
+            if !node.has_terminal && node.children.is_empty() {
+                Some(DiffProofNode::default())
+            } else if node.has_terminal && node.children.is_empty() {
+                Some(DiffProofNode {
+                    kind: DiffProofNodeKind::Leaf,
+                    edge_prefix: node.edge_prefix,
+                    core_hash: node.terminal_hash,
+                    has_terminal: false,
+                    terminal_hash: [0u8; 32],
+                    children: Vec::new(),
+                })
+            } else if !node.has_terminal && node.children.len() == 1 {
+                let only = node.children.remove(0);
+                let mut merged_prefix = node.edge_prefix;
+                merged_prefix.push(only.branch_byte);
+                merged_prefix.extend_from_slice(&only.node.edge_prefix);
+                let mut child = *only.node;
+                child.edge_prefix = merged_prefix;
+                Some(child)
+            } else {
+                Some(node)
+            }
+        }
+    }
+}
+
+fn build_in_range_subtree(
+    items: &[(&[u8], Checksum256)],
+    depth: usize,
+) -> Option<(bool, Vec<u8>, Checksum256)> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return Some((true, items[0].0[depth..].to_vec(), items[0].1));
+    }
+    // Common prefix across all items starting at depth
+    let first = &items[0].0[depth..];
+    let mut lcp = first.len();
+    for (k, _) in &items[1..] {
+        lcp = lcp.min(diff_lcp(first, &k[depth..]));
+    }
+    let edge_prefix = first[..lcp].to_vec();
+    let split_pos = depth + lcp;
+
+    let mut has_terminal = false;
+    let mut terminal_hash = [0u8; 32];
+    let mut start = 0;
+    if items[0].0.len() == split_pos {
+        has_terminal = true;
+        terminal_hash = items[0].1;
+        start = 1;
+    }
+
+    let mut siblings = Vec::new();
+    let mut i = start;
+    while i < items.len() {
+        let branch = items[i].0[split_pos];
+        let mut j = i + 1;
+        while j < items.len() && items[j].0[split_pos] == branch {
+            j += 1;
+        }
+        let (is_leaf, child_edge, child_core) =
+            build_in_range_subtree(&items[i..j], split_pos + 1)?;
+        siblings.push(MerkleSibling {
+            branch_byte: branch,
+            is_leaf,
+            edge_prefix: child_edge,
+            core_hash: child_core,
+        });
+        i = j;
+    }
+    Some((
+        false,
+        edge_prefix,
+        hash_split_core(has_terminal, &terminal_hash, &siblings),
+    ))
+}
+
+fn verify_range_node(
+    rnode: &RangeProofNode,
+    prefix_before: &[u8],
+    items: &[(&[u8], Checksum256)],
+    lower: &[u8],
+    eff_upper: &[u8],
+) -> Option<Checksum256> {
+    let mut full_prefix = Vec::with_capacity(prefix_before.len() + rnode.edge_prefix.len());
+    full_prefix.extend_from_slice(prefix_before);
+    full_prefix.extend_from_slice(&rnode.edge_prefix);
+
+    for (k, _) in items {
+        if !k.starts_with(&full_prefix) {
+            return None;
+        }
+    }
+
+    let (has_terminal, terminal_hash, start) = if rnode.has_pruned_terminal {
+        if !leaf_outside_range(&full_prefix, lower, eff_upper) {
+            return None;
+        }
+        if items.first().map(|(k, _)| *k == full_prefix.as_slice()).unwrap_or(false) {
+            return None;
+        }
+        (true, rnode.pruned_terminal_hash, 0)
+    } else if items.first().map(|(k, _)| *k == full_prefix.as_slice()).unwrap_or(false) {
+        (true, items[0].1, 1)
+    } else {
+        (false, [0u8; 32], 0)
+    };
+
+    let mut all_siblings = Vec::new();
+    for sib in &rnode.pruned_siblings {
+        let mut child_prefix = full_prefix.clone();
+        child_prefix.push(sib.branch_byte);
+        child_prefix.extend_from_slice(&sib.edge_prefix);
+        let outside = if sib.is_leaf {
+            leaf_outside_range(&child_prefix, lower, eff_upper)
+        } else {
+            subtree_outside_range(&child_prefix, lower, eff_upper)
+        };
+        if !outside {
+            return None;
+        }
+        all_siblings.push(sib.clone());
+    }
+
+    // Group remaining items by branch byte
+    let mut by_branch: std::collections::BTreeMap<u8, Vec<(&[u8], Checksum256)>> =
+        std::collections::BTreeMap::new();
+    for &(k, h) in &items[start..] {
+        if k.len() <= full_prefix.len() {
+            return None;
+        }
+        by_branch.entry(k[full_prefix.len()]).or_default().push((k, h));
+    }
+
+    let mut expanded_bytes = std::collections::BTreeSet::new();
+    for (b, sub) in &rnode.expanded_children {
+        if !expanded_bytes.insert(*b) {
+            return None;
+        }
+        let sub_items = by_branch.remove(b).unwrap_or_default();
+        let mut next_before = full_prefix.clone();
+        next_before.push(*b);
+        let core = verify_range_node(sub, &next_before, &sub_items, lower, eff_upper)?;
+        all_siblings.push(MerkleSibling {
+            branch_byte: *b,
+            is_leaf: false,
+            edge_prefix: sub.edge_prefix.clone(),
+            core_hash: core,
+        });
+    }
+
+    for (b, sub_items) in by_branch {
+        let (is_leaf, child_edge, child_core) =
+            build_in_range_subtree(&sub_items, full_prefix.len() + 1)?;
+        all_siblings.push(MerkleSibling {
+            branch_byte: b,
+            is_leaf,
+            edge_prefix: child_edge,
+            core_hash: child_core,
+        });
+    }
+
+    all_siblings.sort_by_key(|s| s.branch_byte);
+    if !all_siblings
+        .windows(2)
+        .all(|w| w[0].branch_byte < w[1].branch_byte)
+    {
+        return None;
+    }
+
+    Some(hash_split_core(has_terminal, &terminal_hash, &all_siblings))
 }
 
 pub const CHUNK_DOMAIN_LEAF: u8 = 0x10;

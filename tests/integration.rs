@@ -290,4 +290,114 @@ fn offline_verify_state_proof_covers_inclusion_redacted_and_non_inclusion() {
     }
 }
 
+#[test]
+fn offline_verify_range_and_diff_proofs_with_tamper_rejection() {
+    use veritrie::{AnchoredRangeProof, BlockHeaderAnchor, RANGE_PROOF_VERSION};
+
+    let art = CowArt::new();
+    let mk_anchor = |state_root| BlockHeaderAnchor {
+        block_num: 10,
+        block_id: "0000000a".into(),
+        producer: "local".into(),
+        state_root,
+        header_signature: String::new(),
+    };
+
+    // --- 1. verify_range_proof ---
+    let empty = ArtRoot::empty();
+    let empty_range = AnchoredRangeProof {
+        version: RANGE_PROOF_VERSION.into(),
+        anchor: mk_anchor([0u8; 32]),
+        proof: Merkleizer::prove_range(&empty, b"a", b"z", 10),
+    };
+    assert!(Merkleizer::verify_range_proof(&empty_range));
+
+    let single = art.upsert(&empty, b"mid", b"val");
+    let single_root = Merkleizer::compute_root(&single);
+    for (lo, hi) in [(b"a".as_slice(), b"z".as_slice()), (b"n", b"z")] {
+        let rp = AnchoredRangeProof {
+            version: RANGE_PROOF_VERSION.into(),
+            anchor: mk_anchor(single_root),
+            proof: Merkleizer::prove_range(&single, lo, hi, 5),
+        };
+        assert!(Merkleizer::verify_range_proof(&rp));
+    }
+
+    let mut r = ArtRoot::empty();
+    for (k, v) in [
+        (b"a".as_slice(), b"1".as_slice()),
+        (b"ab", b"2"),
+        (b"abc", b"3"),
+        (b"abd", b"4"),
+        (b"b", b"5"),
+        (b"ba", b"6"),
+        (b"c/1", b"7"),
+        (b"c/2", b"8"),
+    ] {
+        r = art.upsert(&r, k, v);
+    }
+    let root = Merkleizer::compute_root(&r);
+
+    // Full range, bounded range, paginated range (has_more=true), and disjoint pruned range
+    for (lo, hi, lim) in [
+        (b"".as_slice(), b"".as_slice(), 0usize),
+        (b"a", b"b", 0),
+        (b"a", b"c", 2),
+        (b"ab", b"ba", 3),
+        (b"d", b"z", 5),
+    ] {
+        let rp = AnchoredRangeProof {
+            version: RANGE_PROOF_VERSION.into(),
+            anchor: mk_anchor(root),
+            proof: Merkleizer::prove_range(&r, lo, hi, lim),
+        };
+        assert!(
+            Merkleizer::verify_range_proof(&rp),
+            "range verify failed for [{:?}, {:?}) limit={}",
+            lo,
+            hi,
+            lim
+        );
+    }
+
+    // Omission attack: dropping an entry from a valid range proof MUST fail
+    let mut omitted = AnchoredRangeProof {
+        version: RANGE_PROOF_VERSION.into(),
+        anchor: mk_anchor(root),
+        proof: Merkleizer::prove_range(&r, b"a", b"c", 0),
+    };
+    assert!(Merkleizer::verify_range_proof(&omitted));
+    omitted.proof.entries.remove(1);
+    assert!(!Merkleizer::verify_range_proof(&omitted));
+
+    // --- 2. verify_diff_proof ---
+    // Empty -> populated
+    let diff_init = Merkleizer::prove_diff_roots(&empty, &r, mk_anchor(root));
+    assert!(Merkleizer::verify_diff_proof(&diff_init));
+
+    // Mixed upsert + update + remove (leaving "c/*" subtree opaque!)
+    let mut r_next = art.upsert(&r, b"ab", b"22");
+    r_next = art.upsert(&r_next, b"abe", b"99");
+    let (r_next, removed) = art.remove(&r_next, b"abd");
+    assert!(removed);
+    let next_root = Merkleizer::compute_root(&r_next);
+    let diff_mixed = Merkleizer::prove_diff_roots(&r, &r_next, mk_anchor(next_root));
+    assert!(Merkleizer::verify_diff_proof(&diff_mixed));
+
+    // Tampered mutation value MUST fail
+    let mut bad_diff = diff_mixed.clone();
+    bad_diff.proof.mutations[0].value = b"tampered".to_vec();
+    assert!(!Merkleizer::verify_diff_proof(&bad_diff));
+
+    // Tampered post state root MUST fail
+    let mut bad_root = diff_mixed.clone();
+    bad_root.anchor.state_root[0] ^= 0xff;
+    assert!(!Merkleizer::verify_diff_proof(&bad_root));
+
+    // Populated -> empty
+    let diff_clear = Merkleizer::prove_diff_roots(&r_next, &empty, mk_anchor([0u8; 32]));
+    assert!(Merkleizer::verify_diff_proof(&diff_clear));
+}
+
+
 
