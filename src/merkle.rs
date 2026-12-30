@@ -459,54 +459,263 @@ fn diff_nodes(pre: &Arc<TrieNode>, post: &Arc<TrieNode>, out: &mut Vec<DiffMutat
                 });
             }
         }
-        _ => {
-            let mut pre_entries = Vec::new();
-            let mut post_entries = Vec::new();
-            collect_subtree_entries(pre, &mut pre_entries);
-            collect_subtree_entries(post, &mut post_entries);
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < pre_entries.len() || j < post_entries.len() {
-                if j == post_entries.len()
-                    || (i < pre_entries.len() && pre_entries[i].0 < post_entries[j].0)
-                {
-                    let (k, v, _) = pre_entries[i];
-                    out.push(DiffMutation {
-                        op: DiffOp::Remove,
-                        key: k.to_vec(),
-                        value_tag: v.tag,
-                        value: Vec::new(),
-                        value_redacted: false,
-                        entry_hash: [0u8; 32],
-                    });
-                    i += 1;
-                } else if i == pre_entries.len() || post_entries[j].0 < pre_entries[i].0 {
-                    let (k, v, eh) = post_entries[j];
-                    out.push(DiffMutation {
-                        op: DiffOp::Upsert,
-                        key: k.to_vec(),
-                        value_tag: v.tag,
-                        value: v.bytes.clone(),
-                        value_redacted: false,
-                        entry_hash: eh,
-                    });
-                    j += 1;
-                } else {
-                    let (k, pv, _) = pre_entries[i];
-                    let (_, qv, qh) = post_entries[j];
-                    if pv.tag != qv.tag || pv.bytes != qv.bytes {
-                        out.push(DiffMutation {
-                            op: DiffOp::Upsert,
-                            key: k.to_vec(),
-                            value_tag: qv.tag,
-                            value: qv.bytes.clone(),
-                            value_redacted: false,
-                            entry_hash: qh,
-                        });
+        // Prefix-split fast path: `post` split `pre`'s edge_prefix (`ep2` is a strict prefix of `ep1`).
+        (
+            pre_node,
+            TrieNode::Split {
+                edge_prefix: ep2,
+                terminal: t2,
+                children: c2,
+                ..
+            },
+        ) if pre_node.edge_prefix().len() > ep2.len()
+            && pre_node.edge_prefix().starts_with(ep2.as_slice()) =>
+        {
+            let ep1 = pre_node.edge_prefix();
+            let branch = ep1[ep2.len()];
+            let suffix = &ep1[ep2.len() + 1..];
+            if let Some(b) = t2 {
+                out.push(DiffMutation {
+                    op: DiffOp::Upsert,
+                    key: b.full_key.clone(),
+                    value_tag: b.value.tag,
+                    value: b.value.bytes.clone(),
+                    value_redacted: false,
+                    entry_hash: b.hash(),
+                });
+            }
+            let mut emitted_branch = false;
+            for (b, ch2) in c2 {
+                if !emitted_branch && *b > branch {
+                    collect_all_entries_as_mutations(pre_node, DiffOp::Remove, out);
+                    emitted_branch = true;
+                }
+                if *b == branch {
+                    emitted_branch = true;
+                    // O(1) skip when the hoisted child is bit-identical to pre_node's core
+                    if !(pre_node.is_leaf() == ch2.is_leaf()
+                        && ch2.edge_prefix() == suffix
+                        && pre_node.core_hash() == ch2.core_hash())
+                    {
+                        diff_nodes_shifted_pre(pre_node, suffix, ch2, out);
                     }
-                    i += 1;
-                    j += 1;
+                } else {
+                    collect_all_entries_as_mutations(ch2, DiffOp::Upsert, out);
                 }
             }
+            if !emitted_branch {
+                collect_all_entries_as_mutations(pre_node, DiffOp::Remove, out);
+            }
+        }
+        // Prefix-collapse fast path: `pre` collapsed into `post` (`ep1` is a strict prefix of `ep2`).
+        (
+            TrieNode::Split {
+                edge_prefix: ep1,
+                terminal: t1,
+                children: c1,
+                ..
+            },
+            post_node,
+        ) if post_node.edge_prefix().len() > ep1.len()
+            && post_node.edge_prefix().starts_with(ep1.as_slice()) =>
+        {
+            let ep2 = post_node.edge_prefix();
+            let branch = ep2[ep1.len()];
+            let suffix = &ep2[ep1.len() + 1..];
+            if let Some(a) = t1 {
+                out.push(DiffMutation {
+                    op: DiffOp::Remove,
+                    key: a.full_key.clone(),
+                    value_tag: a.value.tag,
+                    value: Vec::new(),
+                    value_redacted: false,
+                    entry_hash: [0u8; 32],
+                });
+            }
+            let mut emitted_branch = false;
+            for (b, ch1) in c1 {
+                if !emitted_branch && *b > branch {
+                    collect_all_entries_as_mutations(post_node, DiffOp::Upsert, out);
+                    emitted_branch = true;
+                }
+                if *b == branch {
+                    emitted_branch = true;
+                    if !(ch1.is_leaf() == post_node.is_leaf()
+                        && ch1.edge_prefix() == suffix
+                        && ch1.core_hash() == post_node.core_hash())
+                    {
+                        diff_nodes_shifted_post(ch1, post_node, suffix, out);
+                    }
+                } else {
+                    collect_all_entries_as_mutations(ch1, DiffOp::Remove, out);
+                }
+            }
+            if !emitted_branch {
+                collect_all_entries_as_mutations(post_node, DiffOp::Upsert, out);
+            }
+        }
+        _ => {
+            diff_subtrees_flat(pre, post, out);
+        }
+    }
+}
+
+fn diff_nodes_shifted_pre(
+    pre: &TrieNode,
+    pre_suffix: &[u8],
+    post: &Arc<TrieNode>,
+    out: &mut Vec<DiffMutation>,
+) {
+    if let (
+        TrieNode::Split {
+            terminal: t1,
+            children: c1,
+            ..
+        },
+        TrieNode::Split {
+            edge_prefix: ep2,
+            terminal: t2,
+            children: c2,
+            ..
+        },
+    ) = (pre, post.as_ref())
+    {
+        if ep2.as_slice() == pre_suffix {
+            diff_split_bodies(t1, c1, t2, c2, out);
+            return;
+        }
+    }
+    diff_subtrees_flat(pre, post, out);
+}
+
+fn diff_nodes_shifted_post(
+    pre: &Arc<TrieNode>,
+    post: &TrieNode,
+    post_suffix: &[u8],
+    out: &mut Vec<DiffMutation>,
+) {
+    if let (
+        TrieNode::Split {
+            edge_prefix: ep1,
+            terminal: t1,
+            children: c1,
+            ..
+        },
+        TrieNode::Split {
+            terminal: t2,
+            children: c2,
+            ..
+        },
+    ) = (pre.as_ref(), post)
+    {
+        if ep1.as_slice() == post_suffix {
+            diff_split_bodies(t1, c1, t2, c2, out);
+            return;
+        }
+    }
+    diff_subtrees_flat(pre, post, out);
+}
+
+fn diff_split_bodies(
+    t1: &Option<crate::cow_art::TerminalEntry>,
+    c1: &[(u8, Arc<TrieNode>)],
+    t2: &Option<crate::cow_art::TerminalEntry>,
+    c2: &[(u8, Arc<TrieNode>)],
+    out: &mut Vec<DiffMutation>,
+) {
+    match (t1, t2) {
+        (None, None) => {}
+        (Some(a), None) => out.push(DiffMutation {
+            op: DiffOp::Remove,
+            key: a.full_key.clone(),
+            value_tag: a.value.tag,
+            value: Vec::new(),
+            value_redacted: false,
+            entry_hash: [0u8; 32],
+        }),
+        (None, Some(b)) => out.push(DiffMutation {
+            op: DiffOp::Upsert,
+            key: b.full_key.clone(),
+            value_tag: b.value.tag,
+            value: b.value.bytes.clone(),
+            value_redacted: false,
+            entry_hash: b.hash(),
+        }),
+        (Some(a), Some(b)) => {
+            if a.value.tag != b.value.tag || a.value.bytes != b.value.bytes {
+                out.push(DiffMutation {
+                    op: DiffOp::Upsert,
+                    key: b.full_key.clone(),
+                    value_tag: b.value.tag,
+                    value: b.value.bytes.clone(),
+                    value_redacted: false,
+                    entry_hash: b.hash(),
+                });
+            }
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < c1.len() || j < c2.len() {
+        if j == c2.len() || (i < c1.len() && c1[i].0 < c2[j].0) {
+            collect_all_entries_as_mutations(&c1[i].1, DiffOp::Remove, out);
+            i += 1;
+        } else if i == c1.len() || c2[j].0 < c1[i].0 {
+            collect_all_entries_as_mutations(&c2[j].1, DiffOp::Upsert, out);
+            j += 1;
+        } else {
+            diff_nodes(&c1[i].1, &c2[j].1, out);
+            i += 1;
+            j += 1;
+        }
+    }
+}
+
+fn diff_subtrees_flat(pre: &TrieNode, post: &TrieNode, out: &mut Vec<DiffMutation>) {
+    let mut pre_entries = Vec::new();
+    let mut post_entries = Vec::new();
+    collect_subtree_entries(pre, &mut pre_entries);
+    collect_subtree_entries(post, &mut post_entries);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < pre_entries.len() || j < post_entries.len() {
+        if j == post_entries.len()
+            || (i < pre_entries.len() && pre_entries[i].0 < post_entries[j].0)
+        {
+            let (k, v, _) = pre_entries[i];
+            out.push(DiffMutation {
+                op: DiffOp::Remove,
+                key: k.to_vec(),
+                value_tag: v.tag,
+                value: Vec::new(),
+                value_redacted: false,
+                entry_hash: [0u8; 32],
+            });
+            i += 1;
+        } else if i == pre_entries.len() || post_entries[j].0 < pre_entries[i].0 {
+            let (k, v, eh) = post_entries[j];
+            out.push(DiffMutation {
+                op: DiffOp::Upsert,
+                key: k.to_vec(),
+                value_tag: v.tag,
+                value: v.bytes.clone(),
+                value_redacted: false,
+                entry_hash: eh,
+            });
+            j += 1;
+        } else {
+            let (k, pv, _) = pre_entries[i];
+            let (_, qv, qh) = post_entries[j];
+            if pv.tag != qv.tag || pv.bytes != qv.bytes {
+                out.push(DiffMutation {
+                    op: DiffOp::Upsert,
+                    key: k.to_vec(),
+                    value_tag: qv.tag,
+                    value: qv.bytes.clone(),
+                    value_redacted: false,
+                    entry_hash: qh,
+                });
+            }
+            i += 1;
+            j += 1;
         }
     }
 }
