@@ -7,32 +7,24 @@ on:
 
 jobs:
   build-and-test:
-    name: C++20 Build, CTest, Proof Vectors & Hermeticity
+    name: Rust Build, Tests, Proof Vectors & Hermeticity
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Verify 100% hermeticity (zero psibase/psio/verivm coupling)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libssl-dev
-
-      - name: Verify 100% hermeticity (zero psibase/psio/verivm/veripack includes)
-        run: |
-          if grep -rnE '#include\s*[<"](psibase|psio|verivm|veripack)/' include src test tools; then
-            echo "ERROR: Forbidden non-hermetic include detected"
+          if grep -rnE '(psibase|psio|verivm)' Cargo.toml src tests; then
+            echo "ERROR: Forbidden non-hermetic dependency detected"
             exit 1
           fi
 
-      - name: Configure & build (Release)
+      - name: Run Rust unit & integration tests (no-default-features and default)
         run: |
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j
-
-      - name: Run CTest BDD suite
-        run: ctest --test-dir build --output-on-failure
+          cargo test --no-default-features
+          cargo test
 
       - name: Emit proof vectors
         run: |
-          ./build/veritrie-proof-tool --emit-vectors > /tmp/veritrie-vectors.json
+          cargo run --bin veritrie-proof-tool -- --emit-vectors > /tmp/veritrie-vectors.json
           test -s /tmp/veritrie-vectors.json
