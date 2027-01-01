@@ -522,6 +522,195 @@ impl Merkleizer {
         root.compute_root_hash()
     }
 
+    /// Offline cryptographic verifier for `veritrie.state_proof.v1` covering
+    /// inclusion, non-inclusion, empty-tree, single-entry, and Private-Edge
+    /// `value_redacted` proofs.
+    pub fn verify_state_proof(anchored: &AnchoredMerkleProof) -> bool {
+        if anchored.version != PROOF_VERSION {
+            return false;
+        }
+        let p = &anchored.proof;
+
+        if p.empty_tree {
+            return !p.is_inclusion
+                && !p.single_entry
+                && p.steps.is_empty()
+                && anchored.anchor.state_root == [0u8; 32];
+        }
+
+        let entry_hash = if p.is_inclusion {
+            if anchored.value_redacted {
+                if anchored.entry_hash == [0u8; 32] {
+                    return false;
+                }
+                anchored.entry_hash
+            } else {
+                let computed = hash_entry(&p.target_key, anchored.value_tag, &anchored.value);
+                if anchored.entry_hash != [0u8; 32] && anchored.entry_hash != computed {
+                    return false;
+                }
+                computed
+            }
+        } else {
+            [0u8; 32]
+        };
+
+        if p.single_entry {
+            if !p.steps.is_empty() {
+                return false;
+            }
+            return if p.is_inclusion {
+                p.root_prefix == p.target_key
+                    && hash_root_envelope(&p.root_prefix, &entry_hash) == anchored.anchor.state_root
+            } else {
+                p.witness_key != p.target_key
+                    && p.root_prefix == p.witness_key
+                    && hash_root_envelope(&p.root_prefix, &p.witness_core_hash)
+                        == anchored.anchor.state_root
+            };
+        }
+
+        if p.steps.is_empty() || p.root_prefix != p.steps[0].edge_prefix {
+            return false;
+        }
+
+        // Precompute split_pos for each step walking top-down
+        let mut split_positions = Vec::with_capacity(p.steps.len());
+        let mut depth = 0usize;
+        for (i, step) in p.steps.iter().enumerate() {
+            let split_pos = depth + step.edge_prefix.len();
+            split_positions.push(split_pos);
+            if i + 1 < p.steps.len() {
+                if p.target_key.len() <= split_pos
+                    || &p.target_key[depth..split_pos] != step.edge_prefix.as_slice()
+                {
+                    return false;
+                }
+                depth = split_pos + 1;
+            }
+        }
+
+        let last_idx = p.steps.len() - 1;
+        let last = &p.steps[last_idx];
+        let last_split = split_positions[last_idx];
+        let last_depth = last_split - last.edge_prefix.len();
+
+        let check_sorted_unique = |sibs: &[MerkleSibling]| -> bool {
+            sibs.windows(2).all(|w| w[0].branch_byte < w[1].branch_byte)
+        };
+
+        let insert_child = |sibs: &[MerkleSibling], child: MerkleSibling| -> Option<Vec<MerkleSibling>> {
+            if sibs.iter().any(|s| s.branch_byte == child.branch_byte) {
+                return None;
+            }
+            let mut merged = Vec::with_capacity(sibs.len() + 1);
+            merged.extend_from_slice(sibs);
+            merged.push(child);
+            merged.sort_by_key(|s| s.branch_byte);
+            if !check_sorted_unique(&merged) {
+                return None;
+            }
+            Some(merged)
+        };
+
+        let mut current_core = if p.is_inclusion {
+            if p.target_key.len() < last_split
+                || &p.target_key[last_depth..last_split] != last.edge_prefix.as_slice()
+            {
+                return false;
+            }
+            if p.target_key.len() == last_split {
+                if !last.has_terminal
+                    || last.terminal_hash != entry_hash
+                    || !check_sorted_unique(&last.siblings)
+                {
+                    return false;
+                }
+                hash_split_core(true, &entry_hash, &last.siblings)
+            } else {
+                let branch = p.target_key[last_split];
+                let leaf_edge = p.target_key[last_split + 1..].to_vec();
+                let Some(merged) = insert_child(
+                    &last.siblings,
+                    MerkleSibling {
+                        branch_byte: branch,
+                        is_leaf: true,
+                        edge_prefix: leaf_edge,
+                        core_hash: entry_hash,
+                    },
+                ) else {
+                    return false;
+                };
+                hash_split_core(last.has_terminal, &last.terminal_hash, &merged)
+            }
+        } else {
+            let prefix_matches = p.target_key.len() >= last_split
+                && &p.target_key[last_depth..last_split] == last.edge_prefix.as_slice();
+            if !prefix_matches {
+                if !check_sorted_unique(&last.siblings) {
+                    return false;
+                }
+                hash_split_core(last.has_terminal, &last.terminal_hash, &last.siblings)
+            } else if p.target_key.len() == last_split {
+                if last.has_terminal || !check_sorted_unique(&last.siblings) {
+                    return false;
+                }
+                hash_split_core(false, &[0u8; 32], &last.siblings)
+            } else {
+                let branch = p.target_key[last_split];
+                if !p.witness_key.is_empty() {
+                    if p.witness_key == p.target_key
+                        || p.witness_key.len() <= last_split
+                        || p.witness_key[..last_split] != p.target_key[..last_split]
+                        || p.witness_key[last_split] != branch
+                    {
+                        return false;
+                    }
+                    let witness_edge = p.witness_key[last_split + 1..].to_vec();
+                    let Some(merged) = insert_child(
+                        &last.siblings,
+                        MerkleSibling {
+                            branch_byte: branch,
+                            is_leaf: true,
+                            edge_prefix: witness_edge,
+                            core_hash: p.witness_core_hash,
+                        },
+                    ) else {
+                        return false;
+                    };
+                    hash_split_core(last.has_terminal, &last.terminal_hash, &merged)
+                } else {
+                    if last.siblings.iter().any(|s| s.branch_byte == branch)
+                        || !check_sorted_unique(&last.siblings)
+                    {
+                        return false;
+                    }
+                    hash_split_core(last.has_terminal, &last.terminal_hash, &last.siblings)
+                }
+            }
+        };
+
+        for i in (0..last_idx).rev() {
+            let step = &p.steps[i];
+            let branch = p.target_key[split_positions[i]];
+            let child_edge = p.steps[i + 1].edge_prefix.clone();
+            let Some(merged) = insert_child(
+                &step.siblings,
+                MerkleSibling {
+                    branch_byte: branch,
+                    is_leaf: false,
+                    edge_prefix: child_edge,
+                    core_hash: current_core,
+                },
+            ) else {
+                return false;
+            };
+            current_core = hash_split_core(step.has_terminal, &step.terminal_hash, &merged);
+        }
+
+        hash_root_envelope(&p.root_prefix, &current_core) == anchored.anchor.state_root
+    }
+
     pub fn prove_inclusion(root: &ArtRoot, target_key: &[u8]) -> MerkleProof {
         let Some(ref tree) = root.root else {
             panic!("cannot prove inclusion in empty tree");

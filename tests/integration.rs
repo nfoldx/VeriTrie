@@ -138,3 +138,156 @@ fn chunked_sha256_root_single_and_multi_thread_are_bit_identical() {
     let empty = veritrie::chunked_sha256_root(&[], 64 * 1024, 4);
     assert_ne!(empty, r1);
 }
+
+#[test]
+fn cow_speculative_branch_isolation_and_diff_proof() {
+    let art = CowArt::new();
+    let mut r0 = ArtRoot::empty();
+    r0 = art.upsert(&r0, b"state/step0", b"init");
+    let root0 = Merkleizer::compute_root(&r0);
+
+    // Fork two speculative branches in O(1)
+    let branch_a = art.upsert(&r0, b"state/step1", b"aborted_candidate");
+    let branch_b = art.upsert(&r0, b"state/step1", b"committed_candidate");
+
+    assert_eq!(art.get(&r0, b"state/step1"), None);
+    assert_eq!(art.get(&branch_a, b"state/step1"), Some(b"aborted_candidate".to_vec()));
+    assert_eq!(art.get(&branch_b, b"state/step1"), Some(b"committed_candidate".to_vec()));
+    assert_eq!(Merkleizer::compute_root(&r0), root0);
+
+    drop(branch_a);
+    let root1 = Merkleizer::compute_root(&branch_b);
+    let anchor = veritrie::BlockHeaderAnchor {
+        block_num: 2,
+        block_id: "00000002".into(),
+        producer: "local".into(),
+        state_root: root1,
+        header_signature: String::new(),
+    };
+    let diff = Merkleizer::prove_diff_roots(&r0, &branch_b, anchor);
+    assert_eq!(diff.proof.pre_state_root, root0);
+    assert_eq!(diff.anchor.state_root, root1);
+    assert_eq!(diff.proof.mutations.len(), 1);
+    assert_eq!(diff.proof.mutations[0].key, b"state/step1");
+}
+
+#[test]
+fn offline_verify_state_proof_covers_inclusion_redacted_and_non_inclusion() {
+    use veritrie::{AnchoredMerkleProof, BlockHeaderAnchor, ValueTag, PROOF_VERSION};
+
+    let art = CowArt::new();
+    let mk_anchor = |state_root| BlockHeaderAnchor {
+        block_num: 1,
+        block_id: "00000001".into(),
+        producer: "local".into(),
+        state_root,
+        header_signature: String::new(),
+    };
+
+    // 1. Empty tree non-inclusion
+    let empty = ArtRoot::empty();
+    let empty_proof = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor([0u8; 32]),
+        value_tag: ValueTag::Bytes,
+        value: Vec::new(),
+        value_redacted: false,
+        entry_hash: [0u8; 32],
+        proof: Merkleizer::prove_non_inclusion(&empty, b"missing"),
+    };
+    assert!(Merkleizer::verify_state_proof(&empty_proof));
+
+    // 2. Single-entry inclusion & non-inclusion
+    let single = art.upsert(&empty, b"only", b"v1");
+    let single_root = Merkleizer::compute_root(&single);
+    let single_inc = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor(single_root),
+        value_tag: ValueTag::Bytes,
+        value: b"v1".to_vec(),
+        value_redacted: false,
+        entry_hash: [0u8; 32],
+        proof: Merkleizer::prove_inclusion(&single, b"only"),
+    };
+    assert!(Merkleizer::verify_state_proof(&single_inc));
+
+    let single_non = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor(single_root),
+        value_tag: ValueTag::Bytes,
+        value: Vec::new(),
+        value_redacted: false,
+        entry_hash: [0u8; 32],
+        proof: Merkleizer::prove_non_inclusion(&single, b"other"),
+    };
+    assert!(Merkleizer::verify_state_proof(&single_non));
+
+    // 3. Multi-node prefix-heavy tree: terminal inclusion, leaf inclusion, valueRedacted, and all non-inclusion cases
+    let mut r = ArtRoot::empty();
+    for (k, v) in [
+        (b"a".as_slice(), b"1".as_slice()),
+        (b"ab", b"2"),
+        (b"abc", b"3"),
+        (b"abd", b"4"),
+        (b"b", b"5"),
+    ] {
+        r = art.upsert(&r, k, v);
+    }
+    let root = Merkleizer::compute_root(&r);
+
+    // Split terminal inclusion ("ab")
+    let term_inc = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor(root),
+        value_tag: ValueTag::Bytes,
+        value: b"2".to_vec(),
+        value_redacted: false,
+        entry_hash: [0u8; 32],
+        proof: Merkleizer::prove_inclusion(&r, b"ab"),
+    };
+    assert!(Merkleizer::verify_state_proof(&term_inc));
+
+    // Leaf inclusion ("abc") + Private-Edge valueRedacted inclusion
+    let leaf_inc = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor(root),
+        value_tag: ValueTag::Bytes,
+        value: b"3".to_vec(),
+        value_redacted: false,
+        entry_hash: [0u8; 32],
+        proof: Merkleizer::prove_inclusion(&r, b"abc"),
+    };
+    assert!(Merkleizer::verify_state_proof(&leaf_inc));
+
+    let redacted_inc = AnchoredMerkleProof {
+        version: PROOF_VERSION.into(),
+        anchor: mk_anchor(root),
+        value_tag: ValueTag::Bytes,
+        value: Vec::new(),
+        value_redacted: true,
+        entry_hash: Merkleizer::hash_entry(b"abc", ValueTag::Bytes, b"3"),
+        proof: Merkleizer::prove_inclusion(&r, b"abc"),
+    };
+    assert!(Merkleizer::verify_state_proof(&redacted_inc));
+
+    // Tampered value fails verification
+    let mut tampered = leaf_inc.clone();
+    tampered.value = b"9".to_vec();
+    assert!(!Merkleizer::verify_state_proof(&tampered));
+
+    // Non-inclusion across missing branch ("abe"), divergent leaf ("abcz"), and unrelated prefix ("z")
+    for missing in [b"abe".as_slice(), b"abcz", b"z"] {
+        let non_inc = AnchoredMerkleProof {
+            version: PROOF_VERSION.into(),
+            anchor: mk_anchor(root),
+            value_tag: ValueTag::Bytes,
+            value: Vec::new(),
+            value_redacted: false,
+            entry_hash: [0u8; 32],
+            proof: Merkleizer::prove_non_inclusion(&r, missing),
+        };
+        assert!(Merkleizer::verify_state_proof(&non_inc), "failed for {:?}", missing);
+    }
+}
+
+
