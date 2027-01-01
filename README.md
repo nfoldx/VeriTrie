@@ -1,6 +1,16 @@
-# VeriTrie (`nfoldx/veritrie`)
+# VeriTrie (`nfoldx/VeriTrie`)
+
+[![crates.io](https://img.shields.io/crates/v/veritrie)](https://crates.io/crates/veritrie)
+[![docs.rs](https://img.shields.io/docsrs/veritrie)](https://docs.rs/veritrie)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
 **VeriTrie** is `nfoldx`'s Verifiable Core hermetic, ordered, copy-on-write verifiable storage engine written in **100% Rust** (`Cargo.toml`, `src/`, `fuzz/`, `examples/`, `tests/`).
+
+## Install
+
+```bash
+cargo add veritrie
+```
 
 ## Core Modules (`src/`)
 
