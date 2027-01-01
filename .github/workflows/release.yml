@@ -20,7 +20,7 @@ jobs:
     name: Publish veritrie to crates.io
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Run Rust tests (no-default-features and default)
         run: |
