@@ -4,7 +4,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Isolated `unsafe` primitives for aligned record framing inside SAL buffers.
@@ -90,6 +94,7 @@ struct SegmentMeta {
 /// refcounted record lifetimes, and deferred segment reclamation.
 pub struct SegmentAllocator {
     dir: Option<PathBuf>,
+    cold_file: Option<File>,
     cfg: SalConfig,
     hot_segments: Vec<Option<Vec<u8>>>,
     seg_meta: Vec<SegmentMeta>,
@@ -108,6 +113,7 @@ impl SegmentAllocator {
         let seg_bytes = cfg.segment_bytes.max(4096);
         Self {
             dir: None,
+            cold_file: None,
             cfg: SalConfig {
                 segment_bytes: seg_bytes,
                 hot_segment_cap: cfg.hot_segment_cap.max(2),
@@ -130,11 +136,15 @@ impl SegmentAllocator {
         fs::create_dir_all(&dir_path)?;
         // Truncate any stale cold spill file from a prior run so cold_bytes=0 matches disk.
         let cold_path = dir_path.join("segments.cold");
-        if cold_path.exists() {
-            OpenOptions::new().write(true).truncate(true).open(&cold_path)?;
-        }
+        let cold_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&cold_path)?;
         let mut s = Self::in_memory(cfg);
         s.dir = Some(dir_path);
+        s.cold_file = Some(cold_file);
         Ok(s)
     }
 
@@ -274,10 +284,23 @@ impl SegmentAllocator {
                     "cold segment addr out of bounds",
                 ));
             }
-            let mut f = File::open(dir.join("segments.cold"))?;
-            f.seek(SeekFrom::Start(*file_off + addr.offset as u64 + 4))?;
+            let abs_off = *file_off + addr.offset as u64 + 4;
             let mut out = vec![0u8; addr.len as usize];
-            f.read_exact(&mut out)?;
+            #[cfg(unix)]
+            {
+                if let Some(ref f) = self.cold_file {
+                    f.read_exact_at(&mut out, abs_off)?;
+                } else {
+                    let f = File::open(dir.join("segments.cold"))?;
+                    f.read_exact_at(&mut out, abs_off)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut f = File::open(dir.join("segments.cold"))?;
+                f.seek(SeekFrom::Start(abs_off))?;
+                f.read_exact(&mut out)?;
+            }
             return Ok(out);
         }
         Err(io::Error::new(io::ErrorKind::NotFound, "segment not found"))

@@ -5,6 +5,7 @@
 
 pub mod cow_art;
 pub mod dax_extent;
+pub mod delta;
 pub mod dwal;
 pub mod merkle;
 pub mod pinned_handle;
@@ -16,6 +17,7 @@ pub use cow_art::{ArtRoot, CowArt, EntryValue, ValueTag};
 pub use dax_extent::{
     DaxError, DaxExtentBuilder, DaxExtentHeader, DaxExtentReader, DaxExtentView,
 };
+pub use delta::{DeltaError, DeltaMark, DeltaOverlay};
 pub use dwal::{DwalConfig, DwalEngine, DwalOp, DwalRecord, DwalStats};
 pub use merkle::{
     chunked_sha256_root, AnchoredDiffProof, AnchoredMerkleProof, AnchoredRangeProof,
