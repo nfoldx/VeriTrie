@@ -12,6 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Checkout sibling nfoldx/VeriPack
+        run: git clone --depth 1 https://github.com/nfoldx/VeriPack.git ../VeriPack
+
       - name: Verify 100% hermeticity (zero psibase/psio/verivm coupling)
         run: |
           if grep -rnE '(psibase|psio|verivm)' Cargo.toml src tests; then

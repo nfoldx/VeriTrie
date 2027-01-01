@@ -22,6 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Checkout sibling nfoldx/VeriPack
+        run: git clone --depth 1 https://github.com/nfoldx/VeriPack.git ../VeriPack
+
       - name: Run Rust tests (no-default-features and default)
         run: |
           cargo test --no-default-features
